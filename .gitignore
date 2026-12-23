@@ -1,0 +1,6 @@
+.blood/
+/leech
+/leech-bin
+# Mock-ups and pictures show real apps and folders, so only the icon is kept here.
+/design/*
+!/design/Leech.icns

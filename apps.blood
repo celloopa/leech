@@ -1,0 +1,261 @@
+namespace leech
+
+@derive(std.Json)
+pub struct AppInfo {
+    name: str,
+    path: str,
+    id: str,
+    bytes: u64,
+    /// Latest sign of use found, as nanoseconds; `0` when there is none.
+    used_ns: i64,
+    used_from: str,
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+pub fn day(ns: i64) -> str {
+    if ns <= 0i64 { return "no sign of use" }
+    // Days to civil date (Hinnant), UTC.
+    let z = ns / 86_400_000_000_000i64 + 719468i64
+    let era = z / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    let mm = if m < 10i64 { "0$m" } else { "$m" }
+    let dd = if d < 10i64 { "0$d" } else { "$d" }
+    "$y-$mm-$dd"
+}
+
+priv fn mtime(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return 0i64 }
+    st.modified.ns
+}
+
+pub fn bundle_id(app: str) -> str needs { std.sys.Process } {
+    ask("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"]).trim().clone()
+}
+
+/// Every `.app` in the usual places, one folder deep.
+pub fn app_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in ["/Applications", "$home/Applications"] {
+        for e in std.sys.Fs.list(dir) catch { _ => [] } {
+            if e.kind != std.sys.FileKind.Dir { continue }
+            let p = "$dir/${e.name}"
+            if e.name.ends_with(".app") { out.push(p); continue }
+            for f in std.sys.Fs.list(p) catch { _ => [] } {
+                if f.kind == std.sys.FileKind.Dir && f.name.ends_with(".app") { out.push("$p/${f.name}") }
+            }
+        }
+    }
+    out
+}
+
+/// Places an app keeps its own files, matched by exact bundle id or exact app name.
+pub fn support_paths(home: str, id: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let tries: Vec<str> = []
+    if id.contains(".") {
+        for d in ["Application Support", "Caches", "HTTPStorages", "WebKit", "Containers", "Application Scripts", "Logs"] { tries.push("$home/Library/$d/$id") }
+        tries.push("$home/Library/HTTPStorages/$id.binarycookies")
+        tries.push("$home/Library/Preferences/$id.plist")
+        tries.push("$home/Library/Saved Application State/$id.savedState")
+        tries.push("$home/Library/LaunchAgents/$id.plist")
+    }
+    if name.len() > 3u64 { for d in ["Application Support", "Caches", "Logs"] { tries.push("$home/Library/$d/$name") } }
+    let out: Vec<str> = []
+    for t in tries { if (std.sys.Fs.exists(t) catch { _ => false }) && !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Spotlight's last-opened date, as days only. Its records can be missing, so a blank means unknown.
+priv fn opened(path: str) -> i64 needs { std.sys.Process } {
+    let raw = ask("/usr/bin/mdls", ["-raw", "-name", "kMDItemLastUsedDate", path.clone()]).trim().clone()
+    if raw.len() < 10u64 || !raw.starts_with("2") { return 0i64 }
+    let y = raw[0..4].parse_u64() catch { _ => return 0i64 }
+    let m = raw[5..7].parse_u64() catch { _ => return 0i64 }
+    let d = raw[8..10].parse_u64() catch { _ => return 0i64 }
+    let yy = if m <= 2u64 { y - 1u64 } else { y }
+    let era = yy / 400u64
+    let yoe = yy - era * 400u64
+    let doy = (153u64 * (if m > 2u64 { m - 3u64 } else { m + 9u64 }) + 2u64) / 5u64 + d - 1u64
+    let days = era * 146097u64 + yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy - 719468u64
+    days.to_i64() * 86_400_000_000_000i64
+}
+
+pub fn list_apps() -> Vec<AppInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let h = home()
+    let paths = app_paths(h)
+    let roots: Vec<str> = ["/Applications", "$h/Applications"]
+    let sizes = std.Map.new<str, u64>()
+    let w = walk_roots(roots, WORKERS) catch { _ => return [] }
+    for p in w.places { sizes.insert(p.path.clone(), p.bytes) }
+    let running = ask("/bin/ps", ["-axo", "comm="])
+    let now = std.sys.Fs.stat("/private/var/run") catch { _ => return [] }
+    let apps = std.tasks.par_map_dynamic<str, AppInfo>(paths, 1u64, |p: str| -> AppInfo {
+        let leaf = leaf_of(p)
+        let name = leaf[0..leaf.len() - 4u64].clone()
+        let id = bundle_id(p)
+        let used = opened(p); let from = if used > 0i64 { "last opened" } else { "" }
+        for s in support_paths(h, id, name) {
+            let t = mtime(s)
+            if t > used { used = t; from = "its files changed" }
+        }
+        if running.contains("$p/") { used = now.modified.ns; from = "running now" }
+        AppInfo { name, path: p.clone(), id, bytes: sizes.get_cloned(p) ?? 0u64, used_ns: used, used_from: from }
+    })
+    apps
+}
+
+/// Whether `entry` (a file or folder name in ~/Library) could belong to an installed app. Matches on
+/// the maker's prefix too, so helpers and suites count as installed.
+pub fn owned(entry: str, ids: Vec<str>) -> bool {
+    let e = lower(entry)
+    for raw in ids {
+        let id = lower(raw)
+        if id.is_empty() { continue }
+        if e == id || e.starts_with("$id.") { return true }
+        let parts = id.split(".")
+        if parts.len() >= 2u64 {
+            let maker = "${parts[0]}.${parts[1]}"
+            if e == maker || e.starts_with("$maker.") { return true }
+        }
+    }
+    false
+}
+
+/// Whether a name is a bundle id such as `com.maker.app`, the only names judged as leftovers.
+pub fn looks_like_id(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 3u64 || name.contains(" ") { return false }
+    let first = lower(parts[0].clone())
+    let known = first == "com" || first == "org" || first == "net" || first == "io" || first == "co" || first == "app" || first == "dev" || first == "me" || first == "us" || first == "de" || first == "ai"
+    known && lower(parts[1].clone()) != "apple"
+}
+
+pub fn leftovers() -> Vec<Place> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let h = home()
+    let paths = app_paths(h)
+    let ids = std.tasks.par_map_dynamic<str, str>(paths, 2u64, |p: str| -> str { bundle_id(p) })
+    // Programs that run without an app: anything a background job starts is in use.
+    for d in ["$h/Library/LaunchAgents", "/Library/LaunchAgents", "/Library/LaunchDaemons"] {
+        for f in std.sys.Fs.list(d) catch { _ => [] } { if f.name.ends_with(".plist") { ids.push(f.name[0..f.name.len() - 6u64].clone()) } }
+    }
+    let out: Vec<Place> = []
+    let dirs: Vec<str> = []
+    for d in ["Application Support", "Caches", "HTTPStorages", "WebKit", "Saved Application State", "Preferences", "Logs"] {
+        for e in std.sys.Fs.list("$h/Library/$d") catch { _ => [] } {
+            let base = e.name.clone()
+            for tail in [".plist", ".savedState", ".binarycookies"] { if base.ends_with(tail) { base = base[0..base.len() - tail.len()].clone() } }
+            if !looks_like_id(base) || owned(base, ids) { continue }
+            let p = "$h/Library/$d/${e.name}"
+            if e.kind == std.sys.FileKind.Dir { dirs.push(p) }
+            else { let st = std.sys.Fs.stat(p) catch { _ => continue }; out.push(Place { path: p, bytes: st.len }) }
+        }
+    }
+    for d in dirs {
+        let one: Vec<str> = [d.clone()]
+        let w = walk_roots(one, 2u64) catch { _ => continue }
+        out.push(Place { path: d.clone(), bytes: w.bytes })
+    }
+    out.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    out
+}
+
+/// The version an app's own update feed offers last, or "".
+priv fn newest_in_feed(feed: str) -> str {
+    let best = ""
+    for piece in feed.split("sparkle:shortVersionString") {
+        let t = piece
+        let v = ""
+        let i = 0u64
+        while i < t.len() && i < 40u64 {
+            let c = t.byte(i)
+            if (c >= 48u8 && c <= 57u8) || (c == 46u8 && !v.is_empty()) { v = "$v${t[i..i + 1u64]}" } else if !v.is_empty() { break }
+            i = i + 1u64
+        }
+        if newer(v, best) { best = v }
+    }
+    best
+}
+
+/// Whether version `a` is higher than `b`, number by number.
+pub fn newer(a: str, b: str) -> bool {
+    let x = a.split("."); let y = b.split(".")
+    let n = if x.len() > y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        let p = if i < x.len() { x[i].parse_u64() catch { _ => 0u64 } } else { 0u64 }
+        let q = if i < y.len() { y[i].parse_u64() catch { _ => 0u64 } } else { 0u64 }
+        if p != q { return p > q }
+    }
+    false
+}
+
+/// Apps with a newer version in their own update feed.
+pub fn updates() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let paths = app_paths(home())
+    let rows = std.tasks.par_map_dynamic<str, str>(paths, 1u64, |p: str| -> str {
+        let feed = ask("/usr/bin/plutil", ["-extract", "SUFeedURL", "raw", "-o", "-", "$p/Contents/Info.plist"]).trim().clone()
+        if !feed.starts_with("https://") { return "" }
+        let have = ask("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$p/Contents/Info.plist"]).trim().clone()
+        let body = ask("/usr/bin/curl", ["-fsSL", "--proto", "=https", "--max-time", "12", "--max-filesize", "5000000", feed])
+        let offer = newest_in_feed(body)
+        if newer(offer, have) { "${leaf_of(p)}  $have -> $offer" } else { "" }
+    })
+    let out: Vec<str> = []
+    for r in rows { if !r.is_empty() { out.push(r.clone()) } }
+    out
+}
+
+@derive(std.Json)
+pub struct Package { name: str, bytes: u64, used_ns: i64, needed_by: u64 }
+
+/// Homebrew packages nothing else needs, with when their commands last appear in shell history.
+pub fn packages() -> Vec<Package> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let brew = "/opt/homebrew/bin/brew"
+    let names: Vec<str> = []
+    for l in ask(brew, ["leaves"]).lines() { if !l.trim().is_empty() { names.push(leaf_of(l.trim().clone())) } }
+    let roots: Vec<str> = ["/opt/homebrew/Cellar"]
+    let sizes = std.Map.new<str, u64>()
+    let w = walk_roots(roots, WORKERS) catch { _ => return [] }
+    for p in w.places { if parent_of(p.path) == "/opt/homebrew/Cellar" { sizes.insert(leaf_of(p.path), p.bytes) } }
+    let last = std.Map.new<str, i64>()
+    let h = home()
+    // `: 1700000000:0;command` lines from zsh. Only the first word is looked at.
+    let hist = std.sys.Fs.read("$h/.zsh_history") catch { _ => [] }
+    let at = 0u64
+    let bytes = hist.view_of()
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, 10u8)
+        let line = std.bytes.to_str(bytes[at..end]) catch { _ => "" }
+        at = end + 1u64
+        if !line.starts_with(": ") { continue }
+        let semi = line.find(";") ?? continue
+        let stamp = line[2..semi].clone()
+        let colon = stamp.find(":") ?? stamp.len()
+        let sec = stamp[0..colon].trim().parse_u64() catch { _ => continue }
+        let typed = line[semi + 1u64..line.len()].clone()
+        for part in typed.split("|") {
+            let words = part.trim().split(" ")
+            let word = leaf_of(words[0].clone())
+            let t = sec.to_i64() * 1_000_000_000i64
+            if (last.get_cloned(word) ?? 0i64) < t { last.insert(word, t) }
+        }
+    }
+    let out: Vec<Package> = []
+    for n in names {
+        let used = 0i64
+        for v in std.sys.Fs.list("/opt/homebrew/Cellar/$n") catch { _ => [] } {
+            for b in std.sys.Fs.list("/opt/homebrew/Cellar/$n/${v.name}/bin") catch { _ => [] } {
+                let t = last.get_cloned(b.name) ?? 0i64
+                if t > used { used = t }
+            }
+        }
+        out.push(Package { name: n.clone(), bytes: sizes.get_cloned(n) ?? 0u64, used_ns: used, needed_by: 0u64 })
+    }
+    out.sort_by(|a: Package, b: Package| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    out
+}

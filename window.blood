@@ -1,0 +1,737 @@
+/// The window: the disk drawn as a tank that drains as things are picked, and one page for each area.
+namespace leech
+
+priv const TANK_W: f32 = 272.0
+priv const ROW_CAP: u64 = 80u64
+
+@derive(Copy, Eq) enum Page { Health, Junk, Performance, Apps, Clutter, Map }
+@derive(Copy, Eq) enum Step { Browse, Review, Working, Done }
+enum Msg { Go(Page), Tab(u64), Toggle(u64), Review, Back, Remove, Tick, Again, Speed, Switch(u64), Chore(u64), Into(str), Up }
+
+/// One line of a list. `verb` is empty when it can only be looked at.
+struct Line { head: str, name: str, note: str, bytes: u64, verb: str, arg: str }
+
+struct Ui {
+    dark: bool = false
+    look: Look
+    page: Page = Page.Health
+    step: Step = Step.Browse
+    tab: u64 = 0u64
+    home: str = ""
+    picks: Vec<Pick> = []
+    done: Vec<Outcome> = []
+    before: u64 = 0u64
+    ready: Vec<bool> = []
+    busy: Vec<bool> = []
+    want: Vec<bool> = []
+    free: u64 = 0u64
+    total: u64 = 1u64
+    vitals: Option<Vitals> = .None
+    speed: Option<Speed> = .None
+    speed_failed: bool = false
+    junk: Vec<Junk> = []
+    old: Vec<Line> = []
+    jobs: Vec<Job2> = []
+    lines: Vec<Vec<Line>> = []
+    map: Vec<Place> = []
+    here: str = ""
+    act: Vec<str> = []
+    acting: str = ""
+    now_ns: i64 = 0i64
+    /// This Mac's distance from UTC, so dates read as they would on its clock.
+    zone_ns: i64 = 0i64
+}
+
+fn hex(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+/// The window's colours, once for light and once for dark. `red` fills, `word` is red to read, `on` sits on red, `here` marks the open page.
+@derive(Copy)
+struct Look { page: ui.Color, card: ui.Color, ink: ui.Color, muted: ui.Color, red: ui.Color, deep: ui.Color, word: ui.Color, on: ui.Color, here: ui.Color, rule: ui.Color, edge: ui.Color, soft: ui.Color, hover: ui.Color
+    /// Space map tiles, from everything else to the largest, and the words on the two small sizes.
+    rest: ui.Color, small: ui.Color, some: ui.Color, large: ui.Color, most: ui.Color }
+
+fn look_for(dark: bool) -> Look {
+    if dark {
+        return Look { page: hex(0x16080Bu32), card: hex(0x260F14u32), ink: hex(0xF7E8EAu32), muted: hex(0xBC9DA3u32), red: hex(0x9A1027u32), deep: hex(0x7A0B1Eu32), word: hex(0xFF8495u32), on: hex(0xFFFFFFu32)
+            here: hex(0x54202Cu32), rule: hex(0x36181Fu32), edge: hex(0x8C5E67u32), soft: hex(0x3A141Cu32), hover: hex(0x200D11u32), rest: hex(0x2C191Du32), small: hex(0x3C0F18u32), some: hex(0x5C0D1Du32), large: hex(0x821025u32), most: hex(0xAB152Fu32) }
+    }
+    Look { page: hex(0xFDF9FAu32), card: hex(0xFFFFFFu32), ink: hex(0x2A0A11u32), muted: hex(0x745058u32), red: hex(0xB4132Du32), deep: hex(0x980E24u32), word: hex(0xB4132Du32), on: hex(0xFFFFFFu32)
+        here: hex(0xFFFFFFu32), rule: hex(0xEEDFE2u32), edge: hex(0xA88089u32), soft: hex(0xFBE6E9u32), hover: hex(0xFBF0F2u32), rest: hex(0xEFE3E5u32), small: hex(0xF8D0D7u32), some: hex(0xF19AA8u32), large: hex(0xB4132Du32), most: hex(0x7A0B20u32) }
+}
+
+const REG: u8 = 8u8
+
+fn face(weight: u8) -> u8 { ui.FACE_USER + weight }
+fn type_in(size: f32, weight: u8, color: ui.Color) -> ui.Style { ui.Style { color: .Some(color), font: ui.Font.sized(size, face(weight)) } }
+
+/// "December 14", with the year when it is not this one.
+pub fn said(ns: i64, now: i64) -> str {
+    if ns <= 0i64 { return "" }
+    let d = day(ns); let today = day(now)
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let m = d[5..7].parse_u64() catch { _ => return d }
+    let n = d[8..10].parse_u64() catch { _ => return d }
+    if d[0..4] == today[0..4] { "${names[m - 1u64]} $n" } else { "${names[m - 1u64]} $n, ${d[0..4]}" }
+}
+
+priv fn capital(s: str) -> str {
+    if s.is_empty() || s.starts_with("macOS") || s.byte(0u64) < 97u8 || s.byte(0u64) > 122u8 { return s.clone() }
+    let at = (s.byte(0u64) - 97u8).to_u64()
+    "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[at..at + 1u64]}${s[1..s.len()]}"
+}
+
+priv fn page_name(p: Page) -> str { match p { .Health => "health", .Junk => "junk", .Performance => "performance", .Apps => "apps", .Clutter => "clutter", .Map => "map" } }
+
+priv fn short(path: str, home: str) -> str { if within(path, home) && path != home { "~${path[home.len()..path.len()]}" } else { path.clone() } }
+
+priv fn picked(s: Ui, l: Line) -> bool { for p in s.picks { if p.verb == l.verb && p.arg == l.arg { return true } }; false }
+priv fn weight_of(s: Ui) -> u64 { let n = 0u64; for p in s.picks { n = n + p.bytes }; n }
+
+/// Which feeds a page and its tab show.
+priv fn feeds_for(p: Page, tab: u64) -> Vec<u64> {
+    match p {
+        .Health => [HEALTH, JUNK, BUILDS, APPS]
+        .Junk => [JUNK, BUILDS]
+        .Performance => [LOGIN]
+        .Apps => [[APPS, UPDATES, LEFTOVERS, PACKAGES][tab]]
+        .Clutter => [[LARGE, COPIES, ALIKE, DOWNLOADS][tab]]
+        .Map => [MAP]
+    }
+}
+
+priv fn junk_lines(s: Ui) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for g in [("System", "Made again when needed"), ("AI", "AI tools"), ("Mail", "Mail"), ("Trash", "Trash")] {
+        for j in s.junk {
+            if j.group != g.0 || j.bytes < 1_000_000u64 { continue }
+            out.push(Line { head: g.1.clone(), name: j.name.clone(), note: capital(j.advice), bytes: j.bytes, verb: if j.clear { "junk" } else { "" }, arg: j.name.clone() })
+        }
+        if g.0 == "System" { for o in s.old { out.push(copy_line(o, "Old builds")) } }
+    }
+    out
+}
+
+priv fn copy_line(l: Line, head: str) -> Line { Line { head: head.clone(), name: l.name.clone(), note: l.note.clone(), bytes: l.bytes, verb: l.verb.clone(), arg: l.arg.clone() } }
+
+/// The biggest things this tool can safely remove, from every area.
+priv fn good_places(s: Ui) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for l in junk_lines(s) { if !l.verb.is_empty() && l.bytes > 100_000_000u64 { out.push(copy_line(l, "")) } }
+    if s.lines.len() > APPS { for l in s.lines[APPS] { if !l.verb.is_empty() && l.head == "Not used in 3 months" && l.bytes > 100_000_000u64 { out.push(copy_line(l, "")) } } }
+    out.sort_by(|a: Line, b: Line| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    while out.len() > 6u64 { let _ = out.pop() catch { _ => break } }
+    out
+}
+
+priv fn page_lines(s: Ui) -> Vec<Line> {
+    match s.page {
+        .Health => good_places(s)
+        .Junk => junk_lines(s)
+        .Apps => { let out: Vec<Line> = []; for l in s.lines[[APPS, UPDATES, LEFTOVERS, PACKAGES][s.tab]] { out.push(copy_line(l, l.head)) }; out }
+        .Clutter => { let out: Vec<Line> = []; for l in s.lines[[LARGE, COPIES, ALIKE, DOWNLOADS][s.tab]] { out.push(copy_line(l, l.head)) }; out }
+        _ => []
+    }
+}
+
+// Drawing
+
+/// Where the loading mark's texture is kept.
+const MARK: u32 = 1u32
+priv fn drop_mark() -> ui.ImageId { ui.ImageId.external(ui.ExternalSlot { raw: MARK }) }
+
+/// Puts `body` at a point inside a stack.
+priv fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, body)
+}
+
+priv fn tank(s: Ui, mut v: ui.View<Msg>, h: f32) {
+    let hue = s.look
+    let now = h * level(s, s.free)
+    let low = h * v.spring("low", level(s, s.free + left_to_go(s)), ui.motion.DRIFT)
+    v.stack("tank", ui.Box { w: .Fixed { pt: TANK_W }, h: .Fill, style: v.style(ui.Style { vibrancy: true, clip_children: true }) }) { mut v =>
+        at(mut v, "free", 20.0, if now < 140.0 { now - 38.0 } else { 44.0 }) { mut v => v.text("t", "${human(s.free)} free", v.style(type_in(20.0, 2u8, hue.ink))) }
+        if s.picks.len() > 0u64 && s.step != Step.Done { at(mut v, "then", 20.0, low + 22.0) { mut v => v.text("t", "${human(s.free + left_to_go(s))} after this", v.style(type_in(13.0, 2u8, hue.on))) } }
+        at(mut v, "nav", 12.0, h - 268.0) { mut v =>
+            let i = 0u64
+            for (p, name) in [(Page.Health, "Health"), (Page.Junk, "Junk"), (Page.Performance, "Performance"), (Page.Apps, "Apps"), (Page.Clutter, "Clutter"), (Page.Map, "Space map")] {
+                let on = s.page == p
+                let dry = h - 268.0 + i.to_f32() * 42.0 < low
+                let st = v.style(ui.Style {
+                    bg: .Some(if on { hue.here } else { ui.Color.clear() }), hover_bg: .Some(if on { hue.here } else { ui.Color.from_rgb(0xFFFFFFu32, 0.14) })
+                    color: .Some(if on { hue.word } else if dry { hue.ink } else { hue.on }), hover_color: .Some(if on { hue.word } else if dry { hue.ink } else { hue.on })
+                    radius: 9.0, pad: ui.Insets { left: 14.0, top: 9.0, right: 14.0, bottom: 9.0 }, font: ui.Font.sized(15.0, face(if on { 2u8 } else { 1u8 }))
+                })
+                v.button_box(name, name, .Fixed { pt: 248.0 }, .Fixed { pt: 38.0 }, st, .Go(p))
+                v.spacer("g$i", .Fill, .Fixed { pt: 4.0 })
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+priv fn push_button(hue: Look, mut v: ui.View<Msg>, key: str, label: str, main: bool, w: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if main { hue.red } else { hue.card }), hover_bg: .Some(if main { hue.deep } else { hue.soft })
+        color: .Some(if main { hue.on } else { hue.ink }), hover_color: .Some(if main { hue.on } else { hue.ink })
+        border_w: if main { 0.0 } else { 1.5 }, border: .Some(hue.edge), radius: 10.0, font: ui.Font.aligned(15.0, face(2u8), ui.TextAlign.Center)
+        pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 12.0 }
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 44.0 }, st, move msg)
+}
+
+priv fn heading(hue: Look, mut v: ui.View<Msg>, title: str, sub: str) {
+    v.text("title", title, v.style(type_in(30.0, 2u8, hue.ink)))
+    v.spacer("tg", .Fill, .Fixed { pt: 4.0 })
+    v.text("sub", sub, v.style(type_in(15.0, 0u8, hue.muted)))
+    v.spacer("sg", .Fill, .Fixed { pt: 22.0 })
+}
+
+priv fn section(hue: Look, mut v: ui.View<Msg>, key: str, title: str, side: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+        v.text("t", title, v.style(type_in(20.0, 2u8, hue.ink)))
+        v.space()
+        v.text("s", side, v.style(type_in(15.0, 1u8, hue.muted)))
+    }
+}
+
+priv fn found(s: Ui) -> u64 { let n = 0u64; for f in [JUNK, BUILDS, APPS] { if s.ready[f] && !s.busy[f] { n = n + 1u64 } }; n }
+
+/// The removal as it happens: each pick waits, goes, then is ticked off.
+priv fn working_page(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let at = s.done.len()
+    let n = s.picks.len()
+    heading(hue, mut v, if at < n { "Removing ${at + 1u64} of $n" } else { "Finishing" }, "You can keep using your Mac.")
+    for i in 0..n {
+        let p = s.picks[i]
+        if i > 0u64 { v.rect("r$i", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) }) }
+        v.row("w$i", ui.Box { h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                if i < at { if s.done[i].ok { tick(hue, mut v, true) } else { v.spacer("x", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }) } }
+                else if i == at { v.image("drops", ui.Size { w: 32.0, h: 32.0 }, drop_mark()) }
+                else { tick(hue, mut v, false) }
+            }
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("name", p.name, v.style(type_in(15.0, 2u8, if i > at { hue.muted } else { hue.ink })))
+                v.text("note", if i > at { "Waiting" } else if i == at { "Removing" } else if s.done[i].ok { "Removed" } else { "Stayed. ${capital(s.done[i].note)}" }, v.style(type_in(13.0, 0u8, hue.muted)))
+            }
+            v.text_box("size", human(p.bytes), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(if i > at { hue.muted } else { hue.ink }), font: ui.Font.aligned(15.0, face(2u8), ui.TextAlign.Right) }))
+        }
+    }
+}
+
+/// The tick box, empty for a line that can only be looked at.
+priv fn tick(hue: Look, mut v: ui.View<Msg>, on: bool) {
+    let st = v.style(ui.Style { bg: .Some(if on { hue.red } else { hue.card }), border_w: if on { 0.0 } else { 1.5 }, border: .Some(hue.edge), radius: 6.0 })
+    v.stack("tick", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: st }) { mut v =>
+        if on {
+            v.canvas_static("mark", ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+                let pen = ui.canvas.StrokeStyle { width: 2.0, ink: hue.on, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(5.0, 10.4), ui.canvas.Pt.new(8.6, 14.0), pen)
+                c.line(ui.canvas.Pt.new(8.6, 14.0), ui.canvas.Pt.new(15.0, 6.8), pen)
+            }
+        }
+    }
+}
+
+priv fn line_row(s: Ui, mut v: ui.View<Msg>, l: Line, i: u64, first: bool) {
+    let hue = s.look
+    let can = !l.verb.is_empty()
+    if !first { v.rect("r$i", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) }) }
+    let st = v.style(ui.Style { radius: 8.0, fade_enter: true, enter_dy: 10.0, fade_exit: true, hover_bg: if can { .Some(hue.hover) } else { .None } })
+    v.row("row$i", ui.Box { h: .Fixed { pt: 58.0 }, gap: 16.0, align: .Center, style: st }) { mut v =>
+        // A click belongs to the node declared last, so it has to come before anything in the row.
+        if can { v.on_click(.Toggle(i)); v.describe(if picked(s, l) { ui.CHECKED } else { 0u8 }, l.name) }
+        if can { tick(hue, mut v, picked(s, l)) } else { v.spacer("no", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }) }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", l.name, v.style(type_in(15.0, 2u8, hue.ink)))
+            if !l.note.is_empty() { v.text("note", l.note, v.style(type_in(13.0, 0u8, hue.muted))) }
+        }
+        if l.bytes > 0u64 { v.text_box("size", human(l.bytes), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(hue.ink), font: ui.Font.aligned(15.0, face(2u8), ui.TextAlign.Right) })) }
+    }
+}
+
+priv fn line_list(s: Ui, mut v: ui.View<Msg>, lines: Vec<Line>) {
+    let hue = s.look
+    let last = "\n"
+    for i in 0..lines.len() {
+        if i >= ROW_CAP { v.text("more", "${lines.len() - ROW_CAP} more. Clear some of these to see them.", v.style(type_in(13.0, 0u8, hue.muted))); break }
+        let l = lines[i]
+        let first = l.head != last
+        if first && !l.head.is_empty() {
+            let sum = 0u64
+            for m in lines { if m.head == l.head { sum = sum + m.bytes } }
+            if i > 0u64 { v.spacer("hg$i", .Fill, .Fixed { pt: 22.0 }) }
+            section(hue, mut v, "h$i", l.head, if sum > 0u64 { human(sum) } else { "" })
+        }
+        line_row(s, mut v, l, i, first)
+        last = l.head.clone()
+    }
+}
+
+priv fn waiting(hue: Look, mut v: ui.View<Msg>, words: str) {
+    v.row("wait", ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.image("drops", ui.Size { w: 40.0, h: 40.0 }, drop_mark())
+        v.text("t", words, v.style(type_in(15.0, 0u8, hue.muted)))
+    }
+}
+
+priv fn tabs(hue: Look, mut v: ui.View<Msg>, on: u64, names: [str; 4]) {
+    v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..4u64 {
+            let now = i == on
+            let st = v.style(ui.Style {
+                bg: .Some(if now { hue.soft } else { ui.Color.clear() }), hover_bg: .Some(hue.soft), color: .Some(if now { hue.word } else { hue.muted }), hover_color: .Some(hue.word)
+                radius: 9.0, pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0 }, font: ui.Font.sized(15.0, face(if now { 2u8 } else { 1u8 }))
+            })
+            v.button_box(names[i], names[i], .Hug, .Fixed { pt: 34.0 }, st, .Tab(i))
+        }
+    }
+    v.spacer("tabg", .Fill, .Fixed { pt: 20.0 })
+}
+
+priv fn metric(hue: Look, mut v: ui.View<Msg>, key: str, name: str, big: str, small: str) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        v.text("n", name, v.style(type_in(13.0, 1u8, hue.muted)))
+        v.text("b", big, v.style(type_in(20.0, 2u8, hue.ink)))
+        v.text("s", small, v.style(type_in(13.0, 0u8, hue.muted)))
+    }
+}
+
+priv fn health_page(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let full = 100u64 - s.free * 100u64 / s.total
+    heading(hue, mut v, "Your Mac is $full% full", if s.picks.is_empty() { "${human(s.free)} free of ${human(s.total)}. Pick things below to make room." } else { "What you picked takes you to ${human(s.free + weight_of(s))} free." })
+    if s.vitals is .Some(k) {
+        let comma = k.battery.find(", ") ?? k.battery.len()
+        v.row("vitals", ui.Box { gap: 20.0 }) { mut v =>
+            metric(hue, mut v, "m", "Memory", "${k.memory_free_percent}% free", "Most: ${k.top_app}")
+            metric(hue, mut v, "p", "Processor", "${k.load_percent}% busy", if k.load_percent > 75u64 { "Working hard" } else if k.load_percent > 30u64 { "Working" } else { "Taking it easy" })
+            if comma < k.battery.len() { metric(hue, mut v, "b", "Battery", k.battery[0..comma], capital(k.battery[comma + 2u64..k.battery.len()].clone())) }
+            v.col("w", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("n", "Internet", v.style(type_in(13.0, 1u8, hue.muted)))
+                if s.speed is .Some(q) {
+                    v.text("b", "${q.down} Mbps down", v.style(type_in(20.0, 2u8, hue.ink)))
+                    v.text("s", "${q.up} Mbps up", v.style(type_in(13.0, 0u8, hue.muted)))
+                } else if s.busy[SPEED] { v.text("b", "Testing", v.style(type_in(20.0, 2u8, hue.ink))); v.text("s", "Takes about 10 seconds", v.style(type_in(13.0, 0u8, hue.muted))) }
+                else {
+                    let st = v.style(ui.Style { color: .Some(hue.word), hover_color: .Some(hue.ink), pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()), font: ui.Font.sized(20.0, face(2u8)) })
+                    v.button_box("go", "Test speed", .Hug, .Fixed { pt: 26.0 }, st, .Speed)
+                    v.text("s", if s.speed_failed { "The test failed. Check your connection" } else { "Uses up to 1 GB of data" }, v.style(type_in(13.0, 0u8, hue.muted)))
+                }
+            }
+        }
+        v.spacer("vg", .Fill, .Fixed { pt: 30.0 })
+    } else { waiting(hue, mut v, "Checking your Mac") }
+    let lines = good_places(s)
+    let sum = 0u64
+    for l in lines { sum = sum + l.bytes }
+    section(hue, mut v, "gs", "Good places to start", if sum > 0u64 { "${human(sum)} in all" } else { "" })
+    if lines.is_empty() {
+        if s.busy[JUNK] || s.busy[APPS] || s.busy[BUILDS] { waiting(hue, mut v, "Looking for space. ${found(s)} of 3 places read") } else { v.text("none", "Nothing big to clear right now. Space map shows what takes the room.", v.style(type_in(15.0, 0u8, hue.muted))) }
+    }
+    line_list(s, mut v, lines)
+}
+
+priv fn act_row(hue: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, label: str, first: bool, move msg: Msg) {
+    if !first { v.rect("${key}r", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) }) }
+    v.row(key, ui.Box { h: .Fixed { pt: 62.0 }, gap: 16.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", name, v.style(type_in(15.0, 2u8, hue.ink)))
+            v.text("note", note, v.style(type_in(13.0, 0u8, hue.muted)))
+        }
+        if label.is_empty() { () } else { push_button(hue, mut v, "do", label, false, 112.0, move msg) }
+    }
+}
+
+priv fn job_note(j: Job2) -> str {
+    let what = if j.off { "Off" } else if j.broken { "Points to an app that is gone" } else if j.running { "Running now" } else { "Runs when it is needed" }
+    if j.mine { what } else { "$what. For every user, so it needs an administrator" }
+}
+
+priv fn performance_page(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    heading(hue, mut v, "Performance", "What starts with your Mac, and upkeep for when something is wrong.")
+    section(hue, mut v, "up", "Upkeep", "")
+    let list = chores()
+    for i in 0..list.len() {
+        let c = list[i]
+        let label = if s.acting == c.name { "Running" } else if s.act.contains(c.name) { "Done" } else { "Run" }
+        act_row(hue, mut v, "c$i", c.title, if c.admin { "${c.why}. Asks for your Mac password" } else { c.why }, label, i == 0u64, .Chore(i))
+    }
+    v.spacer("g", .Fill, .Fixed { pt: 26.0 })
+    let look = 0u64
+    for j in s.jobs { if j.broken && !j.off { look = look + 1u64 } }
+    section(hue, mut v, "bg", "Starts by itself", if look > 0u64 { "$look need a look" } else if s.jobs.is_empty() { "" } else { "${s.jobs.len()} in all" })
+    if s.jobs.is_empty() { waiting(hue, mut v, "Reading what starts with your Mac") }
+    let first = true
+    for pass in 0..3u64 {
+        for i in 0..s.jobs.len() {
+            let j = s.jobs[i]
+            let rank = if j.broken && !j.off { 0u64 } else if j.mine { 1u64 } else { 2u64 }
+            if rank != pass { continue }
+            act_row(hue, mut v, "j$i", j.label, job_note(j), if !j.mine { "" } else if s.acting == j.label { "Working" } else if j.off { "Turn on" } else { "Turn off" }, first, .Switch(i))
+            first = false
+        }
+    }
+}
+
+/// Splits `items` in two near-equal halves by size until each tile has its own box.
+priv fn tiles(hue: Look, mut v: ui.View<Msg>, items: Vec<Place>, a: u64, b: u64, w: f32, h: f32, whole: u64, deeper: Vec<bool>) {
+    if b - a == 1u64 {
+        let p = items[a]
+        let share = p.bytes * 100u64 / whole
+        let rest = p.path.is_empty()
+        let bg = if rest { hue.rest } else if share >= 30u64 { hue.most } else if share >= 12u64 { hue.large } else if share >= 4u64 { hue.some } else { hue.small }
+        let fg = if share >= 12u64 && !rest { hue.on } else { hue.ink }
+        v.col("p$a", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(2.0), style: v.style(ui.Style { fade_enter: true, enter_dy: 14.0 }) }) { mut v =>
+            v.col("tile", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: v.style(ui.Style { bg: .Some(bg), hover_border: if deeper[a] { .Some(hue.ink) } else { .None }, border: .Some(ui.Color.clear()), border_w: 2.0, radius: 8.0, clip_children: true, pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 4.0 } }) }) { mut v =>
+                if deeper[a] { v.on_click(.Into(p.path.clone())) }
+                if w > 70.0 && h > 34.0 { v.text_box("n", if rest { "Everything else" } else { leaf_of(p.path) }, .Fill, .Fixed { pt: if share >= 12u64 && !rest { 26.0 } else { 20.0 } }, v.style(type_in(if share >= 12u64 && !rest { 20.0 } else { 15.0 }, 2u8, fg))) }
+                if w > 70.0 && h > 56.0 { v.text("s", human(p.bytes), v.style(type_in(13.0, 0u8, fg))) }
+            }
+        }
+        return
+    }
+    let total = 0u64
+    for i in a..b { total = total + items[i].bytes }
+    let sum = items[a].bytes; let k = a + 1u64
+    while k < b - 1u64 && sum + items[k].bytes <= total * 55u64 / 100u64 { sum = sum + items[k].bytes; k = k + 1u64 }
+    let part = (sum.to_f64() / total.to_f64()).to_f32()
+    if w >= h {
+        v.row("x$a", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => tiles(hue, mut v, items, a, k, w * part, h, whole, deeper); tiles(hue, mut v, items, k, b, w - w * part, h, whole, deeper) }
+    } else {
+        v.col("y$a", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => tiles(hue, mut v, items, a, k, w, h * part, whole, deeper); tiles(hue, mut v, items, k, b, w, h - h * part, whole, deeper) }
+    }
+}
+
+priv fn map_page(s: Ui, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let hue = s.look
+    let whole = 0u64; let shown = 0u64
+    for p in s.map { if p.path == s.here { whole = p.bytes } }
+    let kids: Vec<Place> = []
+    for p in s.map { if parent_of(p.path) == s.here { kids.push(Place { path: p.path.clone(), bytes: p.bytes }) } }
+    kids.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    if whole == 0u64 { for k in kids { whole = whole + k.bytes } }
+    let list: Vec<Place> = []
+    for k in kids { if list.len() < 14u64 && k.bytes * 100u64 >= whole { shown = shown + k.bytes; list.push(Place { path: k.path.clone(), bytes: k.bytes }) } }
+    if whole > shown && (whole - shown) * 100u64 >= whole { list.push(Place { path: "", bytes: whole - shown }) }
+    list.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    let deeper: Vec<bool> = []
+    for t in list { let any = false; for p in s.map { if !t.path.is_empty() && parent_of(p.path) == t.path { any = true; break } }; deeper.push(any) }
+    if s.here == s.home { heading(hue, mut v, "Space map", if whole > 0u64 { "Your home folder holds ${human(whole)}. Click a folder to see what is in it." } else { "Your home folder, drawn by size." }) }
+    else {
+        heading(hue, mut v, leaf_of(s.here), "${human(whole)} in ${short(s.here, s.home)}")
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Up)
+        push_button(hue, mut v, "up", "Back to ${if parent_of(s.here) == s.home { "Home" } else { leaf_of(parent_of(s.here)) }}", false, 200.0, .Up)
+        v.spacer("ug", .Fill, .Fixed { pt: 14.0 })
+    }
+    if s.map.is_empty() { waiting(hue, mut v, "Measuring your home folder"); return }
+    if list.is_empty() { v.text("none", "Nothing big in here.", v.style(type_in(15.0, 0u8, hue.muted))); return }
+    tiles(hue, mut v, list, 0u64, list.len(), w, if s.here == s.home { h } else { h - 58.0 }, if whole == 0u64 { 1u64 } else { whole }, deeper)
+}
+
+priv fn review_page(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let trash = false; let gone = false
+    for p in s.picks { if p.verb == "trash" || p.verb == "uninstall" { trash = true } else { gone = true } }
+    let sub = if trash && gone { "Each line says where it goes. Trash space comes back when you empty it." } else if trash { "All of this goes to the Trash. The space comes back when you empty it." } else { "All of this is deleted for good. Its owner makes it again when needed." }
+    heading(hue, mut v, "Check before anything goes", if trash { "$sub macOS may ask for your password." } else { sub })
+    let first = true
+    let i = 0u64
+    for p in s.picks {
+        let how = if p.verb == "uninstall" { "To the Trash, with the files it keeps. ${p.arg}" } else if p.verb == "trash" { "To the Trash. ${short(p.arg, s.home)}" } else if p.verb == "clean" { "Deleted for good. A newer build stays. ${short(p.arg, s.home)}" } else if p.verb == "packages" { "Uninstalled. `brew install ${p.arg}` brings it back" } else { "Deleted for good. ${p.note}" }
+        line_row(s, mut v, Line { head: "", name: p.name.clone(), note: how, bytes: p.bytes, verb: "", arg: "" }, i, first)
+        first = false; i = i + 1u64
+    }
+}
+
+priv fn done_page(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let ok = 0u64; let sum = 0u64
+    for d in s.done { if d.ok { ok = ok + 1u64; sum = sum + d.bytes } }
+    let left = s.done.len() - ok
+    let gained = if s.free > s.before { s.free - s.before } else { 0u64 }
+    heading(hue, mut v, "${human(s.free)} free", if ok == 0u64 { "Nothing was removed. Each line below says why." } else if gained + gained / 4u64 + 50_000_000u64 < sum { "$ok removed. ${human(sum - gained)} more comes back when you empty the Trash." } else { "You got back ${human(gained)}." })
+    let i = 0u64
+    for d in s.done {
+        line_row(s, mut v, Line { head: "", name: d.name.clone(), note: if d.ok { if d.note.is_empty() { "Removed" } else { "Removed. ${capital(d.note)}" } } else { "Stayed. ${if d.note.is_empty() { "It could not be removed" } else { capital(d.note) }}" }, bytes: d.bytes, verb: "", arg: "" }, i, i == 0u64)
+        i = i + 1u64
+    }
+}
+
+priv fn foot(s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let n = s.picks.len()
+    let size = human(weight_of(s))
+    v.rect("fr", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) })
+    v.row("foot", ui.Box { h: .Fixed { pt: 75.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 40.0, top: 0.0, right: 40.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(hue.card) }) }) { mut v =>
+        let words = match s.step { .Browse => "$n picked, $size", .Review => "$n picked, $size", .Working => "Removing $size", .Done => "Receipts are kept for everything removed" }
+        v.text("n", words, v.style(type_in(15.0, 1u8, hue.ink)))
+        v.space()
+        match s.step {
+            .Browse => push_button(hue, mut v, "review", "Review $size", true, 190.0, .Review)
+            .Review => { push_button(hue, mut v, "back", "Go back", false, 110.0, .Back); push_button(hue, mut v, "go", "Remove $size", true, 190.0, .Remove) }
+            .Working => ()
+            .Done => push_button(hue, mut v, "again", "See what is left", true, 180.0, .Again)
+        }
+    }
+}
+
+fn draw_window(id: ui.app.Main, s: Ui, mut v: ui.View<Msg>) {
+    let hue = s.look
+    let h = v.height(); let w = v.width()
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(hue.page) }) }) { mut v =>
+        tank(s, mut v, h)
+        v.col("side", ui.Box.fill()) { mut v =>
+            v.scroll("page${page_name(s.page)}-${s.tab}-${if s.step == Step.Browse { "b" } else { "o" }}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 40.0, top: 36.0, right: 40.0, bottom: 30.0 } }) { mut v =>
+                match s.step {
+                    .Review => review_page(s, mut v)
+                    .Working => working_page(s, mut v)
+                    .Done => done_page(s, mut v)
+                    .Browse => match s.page {
+                        .Health => health_page(s, mut v)
+                        .Performance => performance_page(s, mut v)
+                        .Map => map_page(s, mut v, w - TANK_W - 80.0, h - 150.0 - (if s.picks.is_empty() { 0.0 } else { 76.0 }))
+                        .Junk => {
+                            heading(hue, mut v, "Junk", "Files your apps and tools can make or download again.")
+                            if s.junk.is_empty() { waiting(hue, mut v, "Measuring caches and logs") }
+                            line_list(s, mut v, page_lines(s))
+                        }
+                        .Apps => {
+                            heading(hue, mut v, "Apps", ["The size is the app itself. Its own files go with it.", "Newer versions found. Update from each app or from Homebrew.", "Files from makers with no app installed.", "Homebrew packages nothing else needs."][s.tab])
+                            tabs(hue, mut v, s.tab, ["Uninstall", "Updates", "Leftovers", "Packages"])
+                            listed(s, mut v, [APPS, UPDATES, LEFTOVERS, PACKAGES][s.tab])
+                        }
+                        .Clutter => {
+                            heading(hue, mut v, "Clutter", "Your own files. Look at each one before you pick it.")
+                            tabs(hue, mut v, s.tab, ["Large files", "Duplicates", "Similar pictures", "Downloads"])
+                            listed(s, mut v, [LARGE, COPIES, ALIKE, DOWNLOADS][s.tab])
+                        }
+                    }
+                }
+            }
+            if s.step != Step.Browse || !s.picks.is_empty() { foot(s, mut v) }
+        }
+    }
+}
+
+priv fn listed(s: Ui, mut v: ui.View<Msg>, f: u64) {
+    let hue = s.look
+    let lines = page_lines(s)
+    if lines.is_empty() {
+        if s.ready[f] { v.text("none", "Nothing here.", v.style(type_in(15.0, 0u8, hue.muted))) } else { waiting(hue, mut v, ["", "", "", "", "Measuring your apps", "Asking each maker for its newest version", "Looking for files without an app", "Reading Homebrew", "Looking for files over 100 MB", "Comparing files", "Comparing pictures", "Reading Downloads", "", ""][f]) }
+    }
+    line_list(s, mut v, lines)
+}
+
+// Behaviour
+
+fn update_window(mut s: Ui, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Go(p) => { if s.step == Step.Working { return }; s.page = p; s.tab = 0u64; s.step = Step.Browse; for f in feeds_for(p, 0u64) { s.want[f] = true } }
+        .Tab(t) => { s.tab = t; for f in feeds_for(s.page, t) { s.want[f] = true } }
+        .Toggle(i) => {
+            let lines = page_lines(s)
+            if i >= lines.len() { return }
+            let l = lines[i]
+            let kept: Vec<Pick> = []; let was = false
+            for p in s.picks { if p.verb == l.verb && p.arg == l.arg { was = true } else { kept.push(Pick { name: p.name.clone(), note: p.note.clone(), bytes: p.bytes, verb: p.verb.clone(), arg: p.arg.clone() }) } }
+            if !was { kept.push(Pick { name: l.name.clone(), note: l.note.clone(), bytes: l.bytes, verb: l.verb.clone(), arg: l.arg.clone() }) }
+            s.picks = kept
+        }
+        .Review => s.step = Step.Review
+        .Back => s.step = Step.Browse
+        .Remove => { if s.step == Step.Review { s.step = Step.Working; s.act.push("remove") } }
+        .Again => { s.step = Step.Browse; s.page = Page.Health; s.done = [] }
+        .Speed => { s.speed_failed = false; s.want[SPEED] = true }
+        .Switch(i) => { if i < s.jobs.len() && s.acting.is_empty() { s.acting = s.jobs[i].label.clone(); s.act.push(if s.jobs[i].off { "on" } else { "off" }) } }
+        .Chore(i) => { let list = chores(); if i < list.len() && s.acting.is_empty() { s.acting = list[i].name.clone(); s.act.push("upkeep") } }
+        .Into(p) => s.here = p
+        .Up => { if s.here != s.home { s.here = parent_of(s.here) } }
+        .Tick => ()
+    }
+}
+
+/// Files in Library or in a hidden folder belong to an app or tool, which can break without them.
+pub fn kept_by_app(path: str, home: str) -> bool {
+    if !within(path, home) || path == home { return true }
+    let rest = path[home.len() + 1u64..path.len()].clone()
+    rest.starts_with("Library/") || rest.starts_with("Applications/") || rest.starts_with(".") || rest.contains("/.") || rest.contains(".app/") || rest.contains(".photoslibrary/")
+}
+
+/// Turns one saved answer into what the pages show. `false` when it cannot be read.
+priv fn take_feed(mut s: Ui, f: u64, text: str) -> bool {
+    try {
+        if f == HEALTH { let k = std.json.decode<Vitals>(text)?; s.free = k.disk_free; s.total = if k.disk_total == 0u64 { 1u64 } else { k.disk_total }; s.vitals = .Some(move k); return true }
+        if f == SPEED { s.speed = .Some(std.json.decode<Speed>(text)?); return true }
+        if f == JUNK { s.junk = std.json.decode<Vec<Junk>>(text)?; s.junk.sort_by(|a: Junk, b: Junk| -> std.Ordering { b.bytes.cmp(a.bytes) }); return true }
+        if f == LOGIN { s.jobs = std.json.decode<Vec<Job2>>(text)?; return true }
+        if f == MAP { s.map = std.json.decode<Vec<Place>>(text)?; return true }
+        let out: Vec<Line> = []
+        if f == BUILDS {
+            for it in std.json.decode<Report>(text)?.items { if it.verdict == "old" { out.push(Line { head: "Old builds", name: if it.project.is_empty() { leaf_of(it.path) } else { leaf_of(it.project) }, note: "A newer build stays. ${short(it.path, s.home)}", bytes: it.bytes, verb: "clean", arg: it.path.clone() }) } }
+            s.old = out; return true
+        }
+        if f == APPS {
+            let stale = s.now_ns - 90i64 * 86_400_000_000_000i64
+            let list = std.json.decode<Vec<AppInfo>>(text)?
+            for pass in 0..2u64 {
+                for a in list {
+                    let old = a.used_ns > 0i64 && a.used_ns < stale
+                    if old != (pass == 0u64) { continue }
+                    let elsewhere = a.id.starts_with("com.adobe.")
+                    let apple = a.id.starts_with("com.apple.")
+                    let when = if a.used_ns == 0i64 { "No sign of use found" } else if a.used_from == "running now" { "Running now" } else if a.used_from == "last opened" { "Last opened ${said(a.used_ns + s.zone_ns, s.now_ns + s.zone_ns)}" } else { "Its files last changed ${said(a.used_ns + s.zone_ns, s.now_ns + s.zone_ns)}" }
+                    out.push(Line { head: if old { "Not used in 3 months" } else { "Used since then" }, name: a.name.clone(), note: if elsewhere { "$when. Remove it in the Creative Cloud app" } else { when }, bytes: a.bytes, verb: if elsewhere || apple || a.used_from == "running now" { "" } else { "uninstall" }, arg: a.path.clone() })
+                }
+            }
+        }
+        if f == UPDATES { for u in std.json.decode<Vec<str>>(text)? { let gap = u.find("  ") ?? u.find(" ") ?? u.len(); out.push(Line { head: "", name: u[0..gap].clone(), note: u[gap..u.len()].trim().clone(), bytes: 0u64, verb: "", arg: "" }) } }
+        if f == PACKAGES { for p in std.json.decode<Vec<Package>>(text)? { out.push(Line { head: "", name: p.name.clone(), note: if p.used_ns == 0i64 { "Not typed in your shell history. Other tools may still use it" } else { "Last typed ${said(p.used_ns + s.zone_ns, s.now_ns + s.zone_ns)}" }, bytes: p.bytes, verb: "packages", arg: p.name.clone() }) } }
+        if f == LARGE {
+            let list = std.json.decode<Vec<Place>>(text)?
+            for pass in 0..2u64 { for p in list {
+                let apps_own = kept_by_app(p.path, s.home)
+                if apps_own != (pass == 1u64) { continue }
+                out.push(Line { head: if apps_own { "Kept by your apps" } else { "Yours" }, name: leaf_of(p.path), note: short(parent_of(p.path), s.home), bytes: p.bytes, verb: if apps_own { "" } else { "trash" }, arg: p.path.clone() })
+            } }
+        }
+        if f == LEFTOVERS || f == DOWNLOADS { for p in std.json.decode<Vec<Place>>(text)? { out.push(Line { head: "", name: leaf_of(p.path), note: short(parent_of(p.path), s.home), bytes: p.bytes, verb: "trash", arg: p.path.clone() }) } }
+        if f == COPIES || f == ALIKE {
+            let n = 0u64
+            for set in std.json.decode<Vec<Vec<str>>>(text)? { n = n + 1u64; for p in set { out.push(Line { head: "Set $n, ${set.len()} ${if f == COPIES { "copies" } else { "alike" }}", name: leaf_of(p), note: short(parent_of(p), s.home), bytes: 0u64, verb: if kept_by_app(p, s.home) { "" } else { "trash" }, arg: p.clone() }) } }
+        }
+        s.lines[f] = out
+        true
+    } catch { _ => false }
+}
+
+/// Nanoseconds east of UTC from `+hhmm`.
+priv fn zone(z: str) -> i64 {
+    if z.len() != 5u64 { return 0i64 }
+    let h = z[1..3].parse_u64() catch { _ => return 0i64 }
+    let m = z[3..5].parse_u64() catch { _ => return 0i64 }
+    let ns = (h * 60u64 + m).to_i64() * 60_000_000_000i64
+    if z.starts_with("-") { 0i64 - ns } else { ns }
+}
+
+priv fn level(s: Ui, bytes: u64) -> f32 { let l = (bytes.to_f64() / s.total.to_f64()).to_f32(); if l > 1.0 { 1.0 } else { l } }
+
+/// How much of the picks is still to come: all of them before the removal, the unfinished ones during it. What went
+/// to the Trash still counts, since its space comes back only when the Trash is emptied.
+priv fn left_to_go(s: Ui) -> u64 {
+    if s.step == Step.Done { return 0u64 }
+    let n = 0u64
+    for i in 0..s.picks.len() { if i >= s.done.len() || s.step != Step.Working || s.picks[i].verb == "trash" { n = n + s.picks[i].bytes } }
+    n
+}
+
+/// How hard Leech is working: full when removing, gentler when looking.
+priv fn busy_level(s: Ui) -> f32 {
+    if s.step == Step.Working || !s.acting.is_empty() { return 1.0 }
+    for b in s.busy { if b { return 0.6 } }
+    0.0
+}
+
+priv fn running(s: Ui) -> u64 { let n = 0u64; for b in s.busy { if b { n = n + 1u64 } }; n }
+priv fn wants(s: Ui) -> bool { for w in s.want { if w { return true } }; false }
+
+priv fn stamp(path: str) -> i64 needs { std.sys.Fs } { (std.sys.Fs.stat(path) catch { _ => return 0i64 }).modified.ns }
+
+pub fn open_window(first: str) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, Chip, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let dark = Chip.dark() == 1u64
+    let s = Ui { dark, look: look_for(dark), home: std.sys.Env.var("HOME") ?? return 2u8, now_ns: std.sys.Clock.wall().ns }
+    s.zone_ns = zone(ask("/bin/date", ["+%z"]).trim().clone())
+    s.here = s.home.clone()
+    let seen: Vec<i64> = []
+    for f in 0..FEEDS {
+        s.ready.push(false); s.busy.push(false); s.want.push(false); s.lines.push([]); seen.push(0i64)
+        if f == SPEED { continue }
+        let text = std.sys.Fs.read_text(feed_file(f)) catch { _ => continue }
+        if take_feed(mut s, f, text) { s.ready[f] = true; seen[f] = stamp(feed_file(f)) }
+    }
+    s.free = free_bytes("/System/Volumes/Data")
+    for (name, p, t) in [("junk", Page.Junk, 0u64), ("performance", Page.Performance, 0u64), ("apps", Page.Apps, 0u64), ("clutter", Page.Clutter, 0u64), ("map", Page.Map, 0u64)] { if name == first { s.page = p; s.tab = t } }
+    for f in feeds_for(s.page, 0u64) { s.want[f] = true }
+    let job = "${state_dir()}/window/job.json"
+    let act_out = "${state_dir()}/window/act.txt"
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    for w in 0..3u8 { r.font(face(w), "Archivo", w) }
+    let code = std.bytes.of_str(SHADERS)
+    let filled = false; let poll_ns = 0i64
+    while r.next(mut s, |s, mut sh| {
+        sh.window_with(ui.app.MAIN, "Leech", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(980.0, 640.0)), toolbar: .Unified { sidebar_w: TANK_W } }, theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light } })
+        let any = s.step == Step.Working || !s.acting.is_empty() || wants(s)
+        for b in s.busy { if b { any = true } }
+        if any { sh.every("poll", std.time.Duration { ns: 500_000_000i64 }, .Tick) }
+    }, draw_window, update_window) {
+        if !filled {
+            let host = r.window_handle(ui.app.MAIN)
+            if host != 0u64 && Chip.open(host, TANK_W, code.view_of()) == 1u64 {
+                let mark = Chip.mark(80u64)
+                if mark != 0u64 { let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.bind_external(ui.ExternalSlot { raw: MARK }, ui.ExternalSource.MetalTexture, mark, false) } }
+            }
+            filled = true
+        }
+        if (Chip.dark() == 1u64) != s.dark { s.dark = !s.dark; s.look = look_for(s.dark); r.invalidate_all(); r.wake_now() }
+        Chip.goal(level(s, s.free), level(s, s.free + left_to_go(s)), busy_level(s))
+        let clock = std.sys.Clock.wall().ns
+        if clock - poll_ns < 240_000_000i64 && s.act.is_empty() && !wants(s) { continue }
+        poll_ns = clock
+        let changed = false
+        for f in 0..FEEDS {
+            let file = feed_file(f)
+            if s.busy[f] && !(std.sys.Fs.exists("$file.busy") catch { _ => false }) {
+                s.busy[f] = false; changed = true
+                let at = stamp(file)
+                if at != seen[f] {
+                    seen[f] = at
+                    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+                    s.now_ns = std.sys.Clock.wall().ns
+                    if take_feed(mut s, f, text) { s.ready[f] = true }
+                } else if f == SPEED { s.speed_failed = true }
+            }
+            // Two at a time, so a visit to one page never sets the whole Mac to work.
+            if s.want[f] && running(s) < 2u64 {
+                s.want[f] = false
+                // A finished answer stands for an hour; health is read again each time.
+                let fresh = s.ready[f] && f != HEALTH && f != SPEED && std.sys.Clock.wall().ns - seen[f] < 3_600_000_000_000i64
+                if !s.busy[f] && !fresh { s.busy[f] = start_job(feed_words(f, s.home), file, true); changed = true }
+            }
+        }
+        if !s.act.is_empty() {
+            let last = s.act[s.act.len() - 1u64].clone()
+            if last == "remove" {
+                s.act.clear()
+                s.before = free_bytes("/System/Volumes/Data")
+                s.done = []
+                if std.sys.Fs.exists("$job.part") catch { _ => false } { std.sys.Fs.remove("$job.part") catch { _ => () } }
+                let ok = try { std.sys.Fs.write_atomic(job, std.json.encode<Vec<Pick>>(s.picks))?; true } catch { _ => false }
+                if !ok || !start_job(["batch", job.clone(), "--apply"], act_out, false) { s.step = Step.Done; s.done = [Outcome { name: "Nothing started", bytes: 0u64, ok: false, note: "the list of picks could not be saved" }] }
+                changed = true
+            } else if last == "on" || last == "off" || last == "upkeep" {
+                s.act.clear()
+                if !start_job([last.clone(), s.acting.clone(), if last == "upkeep" { "--ask" } else { "--apply" }], act_out, false) { s.acting = "" }
+                changed = true
+            }
+        }
+        if s.step == Step.Working {
+            s.free = free_bytes("/System/Volumes/Data")
+            let part = std.json.decode<Vec<Outcome>>(std.sys.Fs.read_text("$job.part") catch { _ => "[]" }) catch { _ => [] }
+            if part.len() > s.done.len() { s.done = part; changed = true }
+        }
+        if (s.step == Step.Working || !s.acting.is_empty()) && !(std.sys.Fs.exists("$act_out.busy") catch { _ => false }) {
+            changed = true
+            if s.step == Step.Working {
+                s.done = std.json.decode<Vec<Outcome>>(std.sys.Fs.read_text("$job.done") catch { _ => "" }) catch { _ => [Outcome { name: "Unknown", bytes: 0u64, ok: false, note: "the results could not be read" }] }
+                s.picks = []; s.step = Step.Done; s.free = free_bytes("/System/Volumes/Data")
+                for f in [HEALTH, JUNK, BUILDS, APPS, LEFTOVERS, PACKAGES, LARGE, COPIES, ALIKE, DOWNLOADS, MAP] { if s.ready[f] { s.ready[f] = false } }
+                for f in [HEALTH, JUNK, BUILDS, APPS] { s.want[f] = true }
+            } else { let was = s.acting.clone(); s.acting = ""; if (std.sys.Fs.read_text(act_out) catch { _ => "" }).contains("done") { s.act.push(was) }; s.ready[LOGIN] = false; s.want[LOGIN] = true }
+        }
+        if changed { Chip.give_back(); r.invalidate_all(); r.wake_now() }
+    }
+    0u8
+}

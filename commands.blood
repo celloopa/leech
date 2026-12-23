@@ -1,0 +1,258 @@
+namespace leech
+
+priv fn folder(words: Vec<str>, other: str) -> str needs { std.sys.Fs } {
+    if words.is_empty() { return other.clone() }
+    std.sys.Fs.resolve(words[0]) catch { _ => words[0].clone() }
+}
+
+priv fn bar(n: u64, most: u64) -> str {
+    let w = if most == 0u64 { 0u64 } else { n * 24u64 / most }
+    let s = ""
+    for i in 0..24u64 { s = if i < w { "$s█" } else { "$s░" } }
+    s
+}
+
+/// The app a person means by `name`: its name or its full path.
+priv fn find_app(name: str, home: str) -> str needs { std.sys.Fs } {
+    for p in app_paths(home) { if p == name || lower(leaf_of(p)) == lower("$name.app") { return p.clone() } }
+    ""
+}
+
+pub fn run(cmd: str, words: Vec<str>, json: bool, apply: bool, ask_first: bool) -> u8
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let h = std.sys.Env.var("HOME") ?? return 2u8
+    if cmd == "junk" {
+        if !words.is_empty() { return if clear_junk(words[0], apply) == 0u64 { 0u8 } else { 1u8 } }
+        let list = junk()
+        if json { say(std.json.encode<Vec<Junk>>(list)); return 0u8 }
+        for j in list { say("${human(j.bytes)}  ${j.group}: ${j.name}  ${j.path}\n      ${j.advice}") }
+        return 0u8
+    }
+    if cmd == "health" {
+        let v = vitals()
+        if json { say(std.json.encode<Vitals>(v)); return 0u8 }
+        say("disk      ${human(v.disk_free)} free of ${human(v.disk_total)}")
+        say("memory    pressure ${v.memory_level}, ${v.memory_free_percent}% free, ${v.swap_used} swapped to disk")
+        say("processor ${v.load_percent}% busy over the last minute")
+        say("battery   ${v.battery}")
+        say("network   ${human(v.down_bytes)}/s down, ${human(v.up_bytes)}/s up")
+        for d in v.drives { say("drive     $d") }
+        say("most memory (shared pages count in each process)")
+        for a in hogs() { say("  ${human(a.bytes)}  ${a.path}") }
+        return 0u8
+    }
+    if cmd == "login" {
+        let list = jobs()
+        if json { say(std.json.encode<Vec<Job2>>(list)); return 0u8 }
+        say("open at login (change in System Settings > General > Login Items)")
+        for i in login_items() { say("  $i") }
+        say("background jobs")
+        for j in list { say("  ${if j.off { "off    " } else if j.broken { "broken " } else if j.running { "running" } else { "idle   " }}  ${if j.mine { "yours " } else { "system" }}  ${j.label}  ${j.program}") }
+        return 0u8
+    }
+    if cmd == "on" {
+        if words.len() != 1u64 { say("usage: leech on LABEL [--apply]"); return 2u8 }
+        for j in jobs() {
+            if j.label != words[0] || !j.mine { continue }
+            if !apply { say("would switch on  ${j.label}; add --apply to do it"); return 0u8 }
+            let uid = ask("/usr/bin/id", ["-u"]).trim().clone()
+            let _ = ask("/bin/launchctl", ["enable", "gui/$uid/${j.label}"])
+            let _ = ask("/bin/launchctl", ["bootstrap", "gui/$uid", j.file.clone()])
+            say("switched on  ${j.label}"); return 0u8
+        }
+        say("left  ${words[0]}: not one of your background jobs"); return 2u8
+    }
+    if cmd == "top" {
+        let b = busy_now()
+        if json { say(std.json.encode<Busy>(b)); return 0u8 }
+        say("processor ${b.processor_percent}% busy"); for a in b.processor { say("  ${a.tenths / 10u64}.${a.tenths % 10u64}%  ${a.name}") }
+        say("  ${b.rest_tenths / 10u64}.${b.rest_tenths % 10u64}%  everything else")
+        say("memory ${b.memory_free_percent}% free"); for a in b.memory { say("  ${human(a.bytes)}  ${a.name}") }
+        return 0u8
+    }
+    if cmd == "speed" {
+        let v = speed()
+        if json { say(std.json.encode<Speed>(v)); return if v.down == 0u64 { 1u8 } else { 0u8 } }
+        say("${v.down} Mbps down, ${v.up} Mbps up"); return if v.down == 0u64 { 1u8 } else { 0u8 }
+    }
+    if cmd == "off" {
+        if words.len() != 1u64 { say("usage: leech off LABEL [--apply]"); return 2u8 }
+        for j in jobs() {
+            if j.label != words[0] { continue }
+            if !j.mine { say("left  ${j.label}: a system-wide job; it needs an administrator"); return 1u8 }
+            if !apply { say("would switch off  ${j.label}  (undo: launchctl enable gui/UID/${j.label}); add --apply to do it"); return 0u8 }
+            let uid = ask("/usr/bin/id", ["-u"]).trim().clone()
+            let _ = ask("/bin/launchctl", ["bootout", "gui/$uid/${j.label}"])
+            let _ = ask("/bin/launchctl", ["disable", "gui/$uid/${j.label}"])
+            let off = ask("/bin/launchctl", ["print-disabled", "gui/$uid"]).contains("\"${j.label}\" => disabled")
+            if !off { say("left  ${j.label}: macOS refused"); return 1u8 }
+            let _ = record(Receipt { path: j.file.clone(), bytes: 0u64, removed: false, note: "switched off", at_ns: std.sys.Clock.wall().ns })
+            say("switched off  ${j.label}; undo: launchctl enable gui/$uid/${j.label}")
+            return 0u8
+        }
+        say("no background job called ${words[0]}"); return 2u8
+    }
+    if cmd == "upkeep" {
+        for c in chores() {
+            if words.is_empty() { say("${c.name}: ${c.title}. ${c.why}${if c.admin { " (needs an administrator)" } else { "" }}"); continue }
+            if c.name != words[0] { continue }
+            if c.admin && ask_first {
+                let line = c.program.clone(); for a in c.args { line = "$line $a" }
+                let _ = ask("/usr/bin/osascript", ["-e", "do shell script \"$line && echo ok\" with administrator privileges"])
+                say("done"); return 0u8
+            }
+            if c.admin || !(apply || ask_first) { let line = c.program.clone(); for a in c.args { line = "$line $a" }; say("${if c.admin { "run this yourself: sudo" } else { "would run:" }} $line"); return 0u8 }
+            let args: Vec<str> = []
+            for a in c.args { args.push(a.clone()) }
+            say(ask(c.program, args).trim().clone()); say("done"); return 0u8
+        }
+        if words.is_empty() { return 0u8 }
+        say("no task called ${words[0]}"); return 2u8
+    }
+    if cmd == "apps" {
+        let list = list_apps()
+        list.sort_by(|a: AppInfo, b: AppInfo| -> std.Ordering { b.bytes.cmp(a.bytes) })
+        if json { say(std.json.encode<Vec<AppInfo>>(list)); return 0u8 }
+        for a in list { say("${human(a.bytes)}  ${a.name}  ${day(a.used_ns)}${if a.used_from.is_empty() { "" } else { " (${a.used_from})" }}") }
+        return 0u8
+    }
+    if cmd == "uninstall" {
+        if words.len() != 1u64 { say("usage: leech uninstall NAME [--apply] [--ask]"); return 2u8 }
+        let p = find_app(words[0], h)
+        if p.is_empty() { say("no app called ${words[0]}"); return 2u8 }
+        let id = bundle_id(p)
+        if id.starts_with("com.adobe.") { say("left  $p: remove it in the Creative Cloud app, or its shared files stay behind"); return 1u8 }
+        if id.starts_with("com.apple.") { say("left  $p: part of macOS or an Apple app; delete it in Finder"); return 1u8 }
+        let name = leaf_of(p)
+        // The app goes first. If it stays, so do its files, or it would be left without its settings.
+        let kept: Vec<str> = []
+        for s in support_paths(h, id, name[0..name.len() - 4u64].clone()) { kept.push(s.clone()) }
+        if to_trash([p.clone()], apply, ask_first) != 0u64 { return 1u8 }
+        return if kept.is_empty() || to_trash(kept, apply, ask_first) == 0u64 { 0u8 } else { 1u8 }
+    }
+    if cmd == "updates" {
+        if json {
+            let all = updates()
+            for l in ask("/opt/homebrew/bin/brew", ["outdated", "--greedy", "--verbose"]).lines() { all.push("$l (Homebrew)") }
+            say(std.json.encode<Vec<str>>(all)); return 0u8
+        }
+        for u in updates() { say("app      $u") }
+        for l in ask("/opt/homebrew/bin/brew", ["outdated", "--greedy", "--verbose"]).lines() { say("package  $l") }
+        say("App Store apps are not checked; see the App Store's Updates page")
+        return 0u8
+    }
+    if cmd == "leftovers" {
+        let list = leftovers()
+        if json { say(std.json.encode<Vec<Place>>(list)); return 0u8 }
+        let sum = 0u64
+        for p in list { sum = sum + p.bytes; say("${human(p.bytes)}  ${p.path}") }
+        say("${human(sum)} from makers with no app installed; check each, then `leech trash PATH`")
+        return 0u8
+    }
+    if cmd == "packages" {
+        if words.is_empty() {
+            let list = packages()
+            if json { say(std.json.encode<Vec<Package>>(list)); return 0u8 }
+            for p in list { say("${human(p.bytes)}  ${p.name}  ${if p.used_ns == 0i64 { "not typed in your shell history" } else { "last typed ${day(p.used_ns)}" }}") }
+            return 0u8
+        }
+        let brew = "/opt/homebrew/bin/brew"
+        let known = false
+        for p in ask(brew, ["leaves"]).lines() { if leaf_of(p.trim().clone()) == words[0] { known = true } }
+        if !known { say("left  ${words[0]}: not installed, or another package needs it"); return 1u8 }
+        if !apply { say("would uninstall ${words[0]} and anything only it used (undo: brew install ${words[0]}); add --apply to do it"); return 0u8 }
+        let _ = ask(brew, ["uninstall", words[0].clone()])
+        if std.sys.Fs.exists("/opt/homebrew/Cellar/${words[0]}") catch { _ => true } { say("left  ${words[0]}: Homebrew refused"); return 1u8 }
+        let _ = ask(brew, ["autoremove"])
+        let _ = record(Receipt { path: "brew:${words[0]}", bytes: 0u64, removed: true, note: "undo: brew install ${words[0]}", at_ns: std.sys.Clock.wall().ns })
+        say("uninstalled ${words[0]}; undo: brew install ${words[0]}")
+        return 0u8
+    }
+    if cmd == "batch" {
+        if !apply { say("batch requires explicit --apply"); return 2u8 }
+        // The window's own way in: a file of picks, each run as its own command, with results written beside it.
+        if words.len() != 1u64 { return 2u8 }
+        let picks = std.json.decode<Vec<Pick>>(std.sys.Fs.read_text(words[0]) catch { _ => return 2u8 }) catch { _ => return 2u8 }
+        if picks.is_empty() { return 2u8 }
+        for p in picks { if !valid_pick(p.verb, p.arg) { return 2u8 } }
+        let me = std.sys.Process.self_path() catch { _ => return 2u8 }
+        let done: Vec<Outcome> = []
+        for p in picks {
+            let out = std.sys.command(me)
+            for a in [p.verb.clone(), p.arg.clone(), "--apply"] { std.sys.arg(mut out, a) }
+            if p.verb == "uninstall" || p.verb == "trash" { std.sys.arg(mut out, "--ask") }
+            let r = std.sys.Process.run_status(out) catch { _ => { done.push(Outcome { name: p.name.clone(), bytes: 0u64, ok: false, note: "could not start" }); continue } }
+            let ok = r.status == (std.sys.Exit.Code { code: 0u8 })
+            let note = ""; let bytes = p.bytes
+            for l in r.stdout.lines() { if l.starts_with("bytes ") { bytes = l[6..l.len()].parse_u64() catch { _ => bytes } } else if l.starts_with("cleared  ") && l.contains("; ") { note = "what open apps use stayed" } }
+            for l in r.stdout.lines() { if l.starts_with("left  ") { let at = l.find(": ") ?? continue; note = l[at + 2u64..l.len()].clone() } }
+            done.push(Outcome { name: p.name.clone(), bytes: if ok { bytes } else { 0u64 }, ok, note })
+            std.sys.Fs.write_atomic("${words[0]}.part", std.json.encode<Vec<Outcome>>(done)) catch { _ => () }
+        }
+        std.sys.Fs.write_atomic("${words[0]}.done", std.json.encode<Vec<Outcome>>(done)) catch { _ => return 1u8 }
+        return 0u8
+    }
+    if cmd == "trash" {
+        if words.is_empty() { say("usage: leech trash [--apply] PATH..."); return 2u8 }
+        return if to_trash(words, apply, ask_first) == 0u64 { 0u8 } else { 1u8 }
+    }
+    if cmd == "similar" {
+        let dirs: Vec<str> = []
+        for w in words { dirs.push(w.clone()) }
+        if dirs.is_empty() { for d in ["Desktop", "Downloads", "Pictures", "Documents"] { dirs.push("$h/$d") } }
+        let sets = similar(dirs, never_open(h) catch { _ => { say("cannot read the never-open list"); return 2u8 } })
+        if json { say(std.json.encode<Vec<Vec<str>>>(sets)); return 0u8 }
+        for s in sets { say("${s.len()} alike"); for p in s { say("  $p") } }
+        say("${sets.len()} sets; HEIC pictures are not compared")
+        return 0u8
+    }
+    if cmd == "downloads" || cmd == "large" || cmd == "duplicates" || cmd == "map" {
+        let root = folder(words, if cmd == "downloads" { "$h/Downloads" } else if cmd == "map" { "/System/Volumes/Data" } else { h.clone() })
+        let one: Vec<str> = [root.clone()]
+        let w = walk_all(one, WORKERS, cmd == "map") catch { _ => { say("cannot read $root"); return 2u8 } }
+        if cmd == "map" {
+            w.places.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+            if json { say(std.json.encode<Vec<Place>>(w.places)); return 0u8 }
+            say("${human(w.bytes)}  $root  (${w.unreadable} folders macOS would not open)")
+            for p in w.places { if parent_of(p.path) == root && p.bytes > w.bytes / 200u64 {
+                say("${bar(p.bytes, w.bytes)}  ${human(p.bytes)}  ${leaf_of(p.path)}")
+                let n = 0u64
+                for q in w.places { if n < 4u64 && parent_of(q.path) == p.path && q.bytes > w.bytes / 100u64 { say("${bar(q.bytes, w.bytes)}      ${human(q.bytes)}  ${leaf_of(q.path)}"); n = n + 1u64 } }
+            } }
+            return 0u8
+        }
+        if cmd == "duplicates" {
+            let sets = duplicates(w.big)
+            if json { let flat: Vec<Vec<str>> = []; for s in sets { let v: Vec<str> = []; for f in s { v.push(f.path.clone()) }; flat.push(v) }; say(std.json.encode<Vec<Vec<str>>>(flat)); return 0u8 }
+            let waste = 0u64
+            for s in sets { waste = waste + s[0].size * (s.len() - 1u64); say("${human(s[0].size)} each, ${s.len()} copies"); for f in s { say("  ${day(f.mtime_ns)}  ${f.path}") } }
+            say("${sets.len()} sets, up to ${human(waste)} in extra copies (less where macOS already shares them)")
+            return 0u8
+        }
+        let rows: Vec<File> = []
+        for f in w.big { if cmd == "downloads" || (f.size >= 100_000_000u64 && !f.path.contains("/.git/")) { rows.push(f.clone()) } }
+        if cmd == "downloads" { rows.sort_by(|a: File, b: File| -> std.Ordering { a.mtime_ns.cmp(b.mtime_ns) }) } else { rows.sort_by(|a: File, b: File| -> std.Ordering { b.size.cmp(a.size) }) }
+        let list: Vec<Place> = []
+        for f in rows { list.push(Place { path: f.path.clone(), bytes: f.size }) }
+        if json { say(std.json.encode<Vec<Place>>(list)); return 0u8 }
+        for f in rows { say("${human(f.size)}  ${day(f.mtime_ns)}  ${f.path}") }
+        return 0u8
+    }
+    say("leech: no command called $cmd; try `leech help`"); 2u8
+}
+
+priv fn valid_pick(verb: str, arg: str) -> bool {
+    if arg.trim().is_empty() || arg.starts_with("-") { return false }
+    if verb == "trash" || verb == "clean" || verb == "uninstall" { return arg.starts_with("/") && arg != "/" }
+    verb == "junk" || verb == "packages"
+}
+
+test "batch refuses other commands and options before starting work" {
+    assert !valid_pick("batch", "/tmp/job")
+    assert !valid_pick("clean", "--all")
+    assert !valid_pick("trash", "/")
+    assert !valid_pick("off", "job")
+    assert !valid_pick("packages", "")
+    assert valid_pick("trash", "/tmp/example")
+    assert valid_pick("junk", "Example cache")
+}

@@ -1,0 +1,162 @@
+namespace leech
+
+priv const HELP: str = "leech: finds what fills and slows this Mac. Looks by default; --apply makes a change.
+
+Window       leech window                     everything below, to look at and click
+
+Junk         leech junk                       caches, logs, AI files, mail attachments, Trash
+             leech junk NAME [--apply]        clear one that is made again
+Builds       leech scan [--all] [FOLDER...]   old builds, caches and installed packages
+             leech clean [--apply] [PATH...]  remove old builds, or a cache you name
+Performance  leech health                     disk, memory, battery, processor, network, drives
+             leech login                      apps that open at login, and background jobs
+             leech off LABEL [--apply]        switch off one of your background jobs
+             leech on LABEL [--apply]         switch it back on
+             leech upkeep [NAME --apply]      maintenance tasks
+             leech top                        what is using the processor and memory, by app
+             leech menu                       the menu bar item that shows it
+             leech speed                      internet speed test, about 20 seconds
+Apps         leech apps                       every app by size, with its last sign of use
+             leech uninstall NAME [--apply]   an app and its own files, to the Trash
+             leech updates                    apps and packages with a newer version
+             leech leftovers                  files from apps that are gone
+             leech packages                   Homebrew packages, with last use
+             leech packages NAME [--apply]    uninstall one
+Clutter      leech large [FOLDER]             files over 100 MB
+             leech duplicates [FOLDER]        identical files
+             leech similar [FOLDER...]        pictures that look alike
+             leech downloads                  what sits in Downloads, oldest first
+             leech trash [--apply] PATH...    move things to the Trash
+Map          leech map [FOLDER]               what takes the space
+
+Add --json to any looking command. Receipts: ~/.local/state/leech/receipts.jsonl
+Exit status: 0 done, 1 something was left in place or failed, 2 wrong usage.
+"
+
+pub fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") catch { _ => () } }
+
+pub fn state_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/.local/state/leech" }
+
+priv fn show(it: Item) needs { std.sys.Stdio } {
+    let who = if it.project.is_empty() { "" } else { " [${if it.project.len() > 60u64 { it.project[0..60].clone() } else { it.project.clone() }}]" }
+    say("${it.verdict}  ${human(it.bytes)}  ${it.kind}$who  ${it.path}")
+    if it.verdict == "old" { say("      newer: ${it.keeper}") } else { say("      ${it.why}") }
+}
+
+priv fn scan(args: Vec<str>) -> u8
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let json = false; let all = false
+    let roots: Vec<str> = []
+    for a in args {
+        if a == "--json" { json = true } else if a == "--all" { all = true }
+        else if a.starts_with("-") { std.sys.Stdio.eprintln("leech: unknown option $a"); return 2u8 }
+        else {
+            let r = std.sys.Fs.resolve(a) catch { _ => { std.sys.Stdio.eprintln("leech: cannot open $a"); return 2u8 } }
+            roots.push(r)
+        }
+    }
+    if roots.is_empty() { roots.push(std.sys.Env.var("HOME") ?? return 2u8); roots.push("/private/tmp") }
+    let t = std.time.Timer.start()
+    let w = walk_roots(roots, WORKERS) catch { _ => { std.sys.Stdio.eprintln("leech: a folder could not be read"); return 2u8 } }
+    judge(mut w, std.sys.Clock.wall().ns)
+    let ms = t.elapsed_ms()
+    w.items.sort_by(|a: Item, b: Item| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    w.places.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    let rep = Report {
+        version: 1u32, made_ns: std.sys.Clock.wall().ns, scan_ms: ms, files: w.files, bytes: w.bytes, unreadable: w.unreadable,
+        skipped: w.skipped, places: w.places, items: w.items,
+    }
+    let text = std.json.encode<Report>(rep)
+    let dir = state_dir()
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/last-scan.json", text)? }
+    catch { _ => { std.sys.Stdio.eprintln("leech: could not save the scan"); return 2u8 } }
+    if json { say(text); return 0u8 }
+    let old = 0u64; let count = 0u64; let shown = 0u64
+    for it in rep.items { if it.verdict == "old" { old = old + it.bytes; count = count + 1u64 } }
+    say("read ${rep.files} files, ${human(rep.bytes)}, in $ms ms; ${human(free_bytes("/System/Volumes/Data"))} free; ${rep.unreadable} unreadable, ${rep.skipped.len()} private folders not opened")
+    say("$count old builds, ${human(old)}")
+    for v in ["old", "look", "keep"] {
+        shown = 0u64
+        for it in rep.items {
+            if it.verdict != v || (!all && v != "old" && (shown >= 15u64 || it.bytes < 50_000_000u64)) { continue }
+            show(it); shown = shown + 1u64
+        }
+    }
+    say("largest folders")
+    for i in 0..rep.places.len() { if i < 15u64 { say("  ${human(rep.places[i].bytes)}  ${rep.places[i].path}") } }
+    0u8
+}
+
+priv fn clean(args: Vec<str>) -> u8
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let apply = false
+    let named: Vec<str> = []
+    for a in args {
+        if a == "--apply" { apply = true }
+        else if a.starts_with("-") { std.sys.Stdio.eprintln("leech: unknown option $a"); return 2u8 }
+        else { named.push(a.clone()) }
+    }
+    let dir = state_dir()
+    let text = std.sys.Fs.read_text("$dir/last-scan.json") catch { _ => { std.sys.Stdio.eprintln("leech: run `leech scan` first"); return 2u8 } }
+    let rep = std.json.decode<Report>(text) catch { _ => { std.sys.Stdio.eprintln("leech: the saved scan is damaged; run `leech scan` again"); return 2u8 } }
+    for n in named {
+        let hit = false
+        for it in rep.items { if it.path == n { hit = true } }
+        if !hit { std.sys.Stdio.eprintln("leech: $n is not in the last scan"); return 2u8 }
+    }
+    let open = open_paths() ?? { std.sys.Stdio.eprintln("leech: cannot tell which files are open, so nothing was removed"); return 1u8 }
+    let before = free_bytes("/System/Volumes/Data")
+    let done = 0u64; let total = 0u64; let left = 0u64
+    for it in rep.items {
+        let is_named = named.contains(it.path)
+        if named.len() > 0u64 && !is_named { continue }
+        if named.is_empty() && it.verdict != "old" { continue }
+        let now = std.sys.Clock.wall().ns
+        let note = "removed"
+        let ok = false
+        if refuse(it, is_named, open, now) is .Some(reason) { note = reason }
+        else if !apply { say("would remove  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64; continue }
+        else { ok = try { remove(it.path)?; true } catch { std.sys.IoError { .. } => { note = "removal failed part way"; false } } }
+        if ok { say("removed  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64 }
+        else { say("left  ${it.path}: $note"); left = left + 1u64 }
+        if apply {
+            let line = std.json.encode<Receipt>(Receipt { path: it.path.clone(), bytes: if ok { it.bytes } else { 0u64 }, removed: ok, note, at_ns: now })
+            let log = "$dir/receipts.jsonl"
+            let old = if std.sys.Fs.exists(log) catch { _ => true } {
+                std.sys.Fs.read_text(log) catch { _ => { std.sys.Stdio.eprintln("leech: receipts cannot be read, so stopping here"); return 1u8 } }
+            } else { "" }
+            std.sys.Fs.write_atomic(log, "$old$line\n") catch { _ => std.sys.Stdio.eprintln("leech: receipt not saved") }
+        }
+    }
+    if apply { say("$done removed, ${human(total)} by size; free space ${human(before)} -> ${human(free_bytes("/System/Volumes/Data"))}; $left left") }
+    else { say("$done would go, ${human(total)}; $left left; nothing was changed") }
+    if left > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.MacUnsafeHost, Chip, Bar, std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        // Both apps run this program under their own names, with nothing to say what for.
+        if args.is_empty() && (std.sys.Process.self_path() catch { _ => "" }).ends_with("/Leech Menu") { Bar.run(); return 0u8 }
+        if args.is_empty() && (std.sys.Process.self_path() catch { _ => "" }).ends_with(".app/Contents/MacOS/Leech") { return open_window("") }
+        if args.is_empty() { say(HELP); return 2u8 }
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if args[0] == "window" { return open_window(if rest.is_empty() { "" } else { rest[0].clone() }) }
+        if args[0] == "menu" { Bar.run(); return 0u8 }
+        if args[0] != "help" && args[0] != "--help" {
+            let _ = never_open(std.sys.Env.var("HOME") ?? "") catch { _ => { std.sys.Stdio.eprintln("leech: ~/.config/leech/never-open cannot be read, so nothing was looked at"); return 2u8 } }
+        }
+        if args[0] == "scan" { return scan(rest) }
+        if args[0] == "clean" { return clean(rest) }
+        if args[0] == "help" || args[0] == "--help" { say(HELP); return 0u8 }
+        let json = false; let apply = false; let ask_first = false
+        let words: Vec<str> = []
+        for a in rest {
+            if a == "--json" { json = true } else if a == "--apply" { apply = true } else if a == "--ask" { ask_first = true }
+            else if a.starts_with("-") { std.sys.Stdio.eprintln("leech: unknown option $a"); return 2u8 }
+            else { words.push(a.clone()) }
+        }
+        run(args[0].clone(), words, json, apply, ask_first)
+    }
+}

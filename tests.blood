@@ -1,0 +1,358 @@
+namespace leech
+
+priv const LONG_AGO: i64 = 4_000_000_000_000_000_000i64
+
+priv fn put(path: str, body: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(parent_of(path)) catch { _ => () }
+    std.sys.Fs.write_atomic(path, body) catch { _ => () }
+}
+
+/// A Cargo build folder holding one finished program.
+priv fn cargo(dir: str, name: str) needs { std.sys.Fs } {
+    put("$dir/.rustc_info.json", "{}")
+    put("$dir/CACHEDIR.TAG", "Signature")
+    put("$dir/release/$name.d", "x")
+    put("$dir/release/$name", "program program program")
+    put("$dir/release/deps/lib.rlib", "library")
+}
+
+priv fn sh(script: str) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c"); std.sys.arg(mut c, script)
+    let _ = std.sys.Process.run_status(c) catch { _ => return () }
+}
+
+priv fn look(root: str) -> Walked needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let roots: Vec<str> = [root.clone()]
+    let w = walk_roots(roots, 4u64)?
+    judge(mut w, LONG_AGO)
+    w
+}
+
+priv fn verdict(w: Walked, path: str) -> str {
+    for it in w.items { if it.path == path { return it.verdict.clone() } }
+    "absent"
+}
+
+priv fn item(w: Walked, path: str) -> Item {
+    for it in w.items { if it.path == path { return it.clone() } }
+    Item { path: "", kind: "", project: "", bytes: 0u64, shared: 0u64, files: 0u64, newest_ns: 0i64, inode: 0u64, verdict: "", why: "", keeper: "" }
+}
+
+test "only the older build of the same project is old" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/a/target", "slate"); cargo("$r/b/out", "slate"); cargo("$r/c/target", "other")
+        sh("find '$r/a/target' -type f -exec touch -t 202001010000 {} +")
+        let w = look(r)?
+        assert verdict(w, "$r/a/target") == "old"
+        assert item(w, "$r/a/target").keeper == "$r/b/out"
+        assert verdict(w, "$r/b/out") == "keep"
+        assert verdict(w, "$r/c/target") == "keep"
+    }
+}
+
+test "a folder named target without build markers is not a build" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        put("$r/target/essay.txt", "mine"); put("$r/build/notes.txt", "mine")
+        let w = look(r)?
+        assert w.items.len() == 0u64
+    }
+}
+
+test "tracked files, release packages and unknown projects are never old" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/tracked/target", "one"); cargo("$r/pack/target", "one"); cargo("$r/new/target", "one")
+        put("$r/pack/target/release/One.dmg", "signed")
+        cargo("$r/shot/target", "one"); put("$r/shot/target/check.png", "picture")
+        put("$r/nobody/target/.rustc_info.json", "{}"); put("$r/nobody/target/CACHEDIR.TAG", "x")
+        sh("cd '$r/tracked' && git init -q && git add -f target/release/one")
+        sh("find '$r/tracked/target' '$r/pack/target' '$r/shot/target' '$r/nobody' -type f -exec touch -t 202001010000 {} +")
+        let w = look(r)?
+        assert verdict(w, "$r/tracked/target") == "keep"
+        assert verdict(w, "$r/pack/target") == "look"
+        assert verdict(w, "$r/shot/target") == "look"
+        assert verdict(w, "$r/nobody/target") == "look"
+        assert verdict(w, "$r/new/target") == "keep"
+    }
+}
+
+test "an unfinished newer build does not replace the finished one" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/full/target", "atomic")
+        put("$r/part/Cargo.toml", "[package]\nname = \"atomic\"\n")
+        put("$r/part/target/.rustc_info.json", "{}"); put("$r/part/target/CACHEDIR.TAG", "x")
+        sh("find '$r/full' -type f -exec touch -t 202001010000 {} +")
+        let w = look(r)?
+        assert verdict(w, "$r/full/target") == "keep"
+        assert verdict(w, "$r/part/target") == "look"
+    }
+}
+
+test "never-open folders, links and common names are left alone" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/secret-work/target", "x1"); cargo("$r/SECRET WORK/target", "x1"); cargo("$r/Clients/target", "x1"); put("$r/z/clients/deep/a.txt", "1")
+        cargo("$r/p/target", "app"); cargo("$r/q/target", "app")
+        sh("mkdir -p '$r/s' && ln -s '$r/p/target' '$r/s/target'")
+        let roots: Vec<str> = [r.clone()]
+        let never = names_in("# mine\n\n Secret-Work \nsecret work\n")
+        assert never.len() == 3u64
+        for wide in [false, true] {
+            let all = walk_without(roots, 4u64, wide, never)?
+            assert all.skipped.len() == 4u64
+            for p in all.places { assert !inside_closed(p.path, never) }
+        }
+        let w = walk_without(roots, 4u64, false, never)?
+        judge(mut w, LONG_AGO)
+        assert w.items.len() == 2u64
+        // Without a list only "clients" is closed, and a folder inside a closed one is closed too.
+        assert walk_without(roots, 4u64, false, names_in(""))?.skipped.len() == 2u64
+        let inner: Vec<str> = ["$r/z/clients/deep"]
+        let shut = walk_without(inner, 4u64, true, names_in(""))?
+        assert shut.files == 0u64 && shut.skipped.len() == 1u64
+        assert verdict(w, "$r/p/target") == "keep"
+        assert verdict(w, "$r/q/target") == "keep"
+    }
+}
+
+test "hard links count once and links from outside are shown" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/a/target", "h1")
+        sh("dd if=/dev/zero of='$r/a/target/release/big' bs=1024 count=1024 2>/dev/null; ln '$r/a/target/release/big' '$r/a/target/release/deps/big'")
+        let w = look(r)?
+        let one = item(w, "$r/a/target")
+        assert one.bytes >= 1_048_576u64 && one.bytes < 1_200_000u64
+        assert one.shared == 0u64
+        sh("ln '$r/a/target/release/big' '$r/outside'")
+        let again = look(r)?
+        assert again.bytes < 1_200_000u64
+    }
+}
+
+test "a refusal says what to do next" {
+    assert finder_said("-128\n").contains("password window")
+    assert finder_said("-1743").contains("Automation")
+    assert finder_said("-10000").contains("yourself")
+}
+
+test "removal is refused when anything changed since the scan" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        cargo("$r/a/target", "z1"); cargo("$r/b/target", "z1")
+        sh("find '$r/a/target' -type f -exec touch -t 202001010000 {} +")
+        let w = look(r)?
+        let it = item(w, "$r/a/target")
+        assert it.verdict == "old"
+        let none: Vec<str> = []
+        let held: Vec<str> = ["$r/a/target/release/z1"]
+        assert refuse(it, false, none, LONG_AGO) is .None
+        assert refuse(it, false, held, LONG_AGO) is .Some(_)
+        assert refuse(item(w, "$r/b/target"), true, none, LONG_AGO) is .Some(_)
+        put("$r/a/target/release/fresh", "new")
+        assert refuse(it, false, none, LONG_AGO) is .Some(_)
+        std.sys.Fs.remove("$r/a/target/release/fresh")?
+        assert refuse(it, false, none, LONG_AGO) is .None
+        std.sys.Fs.rename("$r/b/target", "$r/b/moved")?
+        assert refuse(it, false, none, LONG_AGO) is .Some(_)
+        std.sys.Fs.rename("$r/b/moved", "$r/b/target")?
+        remove(it.path)?
+        assert !std.sys.Fs.exists("$r/a/target")?
+        assert std.sys.Fs.exists("$r/b/target/release/z1")?
+    }
+}
+
+test "a Swift package build beats a newer empty one" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        for d in ["full", "stub", "past"] {
+            put("$r/$d/Package.swift", "let package = Package(\n  name: \"Core\",")
+            put("$r/$d/.build/workspace-state.json", "{}")
+        }
+        put("$r/full/.build/debug/Core.o", "object"); put("$r/past/.build/debug/Core.o", "object")
+        sh("find '$r/past' -type f -exec touch -t 202001010000 {} +; find '$r/full' -type f -exec touch -t 202101010000 {} +")
+        let w = look(r)?
+        assert verdict(w, "$r/full/.build") == "keep"
+        assert verdict(w, "$r/past/.build") == "old"
+        assert verdict(w, "$r/stub/.build") == "look"
+    }
+}
+
+test "helper processes count toward their app" {
+    assert app_of("/Applications/Arc.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper") == "Arc"
+    assert app_of("/usr/sbin/cfprefsd") == "cfprefsd"
+}
+
+test "leftovers never match an installed app or its maker's helpers" {
+    let ids: Vec<str> = ["com.adobe.Photoshop", "net.imput.helium"]
+    assert owned("com.adobe.Photoshop", ids)
+    assert owned("com.adobe.crashreporter", ids)
+    assert owned("net.imput.helium.helper", ids)
+    assert !owned("com.adobeother.App", ids)
+    assert !owned("us.zoom.xos", ids)
+    assert looks_like_id("us.zoom.xos")
+    assert !looks_like_id("com.apple.Safari")
+    assert !looks_like_id("Google")
+    assert !looks_like_id("My notes v1.2.3")
+}
+
+test "versions compare by number and dates print" {
+    assert newer("1.10", "1.9")
+    assert !newer("2.0", "2.0.0")
+    assert !newer("", "1.0")
+    assert day(1_700_000_000_000_000_000i64) == "2023-11-14"
+    assert day(1_709_164_800_000_000_000i64) == "2024-02-29"
+}
+
+test "builds inside .config are not removed" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let it = Item { path: "${std.sys.Env.var("HOME") ?? ""}/.config/made-up/target", kind: "cargo", project: "", bytes: 0u64, shared: 0u64, files: 0u64, newest_ns: 0i64, inode: 0u64, verdict: "old", why: "", keeper: "" }
+        assert (refuse(it, true, [], LONG_AGO) ?? "") == "settings, keys or passwords live there"
+    }
+}
+
+test "the never-open list is read, and an unreadable one stops everything" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        put("$r/Documents/ok.txt", "1"); put("$r/Documents/Secret-Work/a.txt", "1")
+        assert never_open(r)?.len() == 1u64
+        assert protected("$r/Documents/Secret-Work/a.txt", r) is .None
+        put("$r/.config/leech/never-open", "secret-work\n")
+        assert never_open(r)?.contains("secret-work")
+        assert protected("$r/Documents/Secret-Work/a.txt", r) is .Some(_)
+        assert protected("$r/Documents/ok.txt", r) is .None
+        sh("chmod 000 '$r/.config/leech/never-open'")
+        assert protected("$r/Documents/ok.txt", r) is .Some(_)
+        sh("rm -f '$r/.config/leech/never-open'; mkdir '$r/.config/leech/never-open'")
+        assert protected("$r/Documents/ok.txt", r) is .Some(_)
+        sh("rmdir '$r/.config/leech/never-open'; printf '\\377\\376' > '$r/.config/leech/never-open'")
+        assert protected("$r/Documents/ok.txt", r) is .Some(_)
+        sh("rm '$r/.config/leech/never-open'; ln -s nowhere '$r/.config/leech/never-open'")
+        assert protected("$r/Documents/ok.txt", r) is .Some(_)
+        sh("rm '$r/.config/leech/never-open'; chmod 000 '$r/.config/leech'")
+        assert protected("$r/Documents/ok.txt", r) is .Some(_)
+        sh("chmod 700 '$r/.config/leech'")
+        assert protected("$r/Documents/ok.txt", r) is .None
+    }
+}
+
+test "the Trash refuses settings, keys, git projects, never-open folders, links and main folders" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        put("$r/Library/Caches/x/a", "1"); put("$r/.ssh/id", "1"); put("$r/.config/any-app/key", "1"); put("$r/Documents/proj/.git/HEAD", "1"); put("$r/Documents/clients/a.txt", "1"); put("$r/Documents/ok.txt", "1")
+        sh("ln -s '$r/Documents' '$r/Library/docs'")
+        assert protected("$r/Documents/ok.txt", r) is .None
+        assert protected("$r/Library/Caches/x", r) is .None
+        for bad in ["$r", "$r/Documents", "$r/Library/Caches", "$r/.ssh/id", "$r/.config", "$r/.config/any-app", "$r/.config/any-app/key", "$r/Documents/proj", "$r/Documents/clients/a.txt", "$r/Library/docs/ok.txt", "$r/Documents/none", "/System/Library/Fonts", "/etc/hosts"] {
+            assert protected(bad, r) is .Some(_)
+        }
+    }
+}
+
+test "duplicates need equal contents, and one file with two names is not one" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        sh("cd '$r'; dd if=/dev/urandom of=a bs=1048576 count=3 2>/dev/null; cp a b; cp a c; printf X | dd of=c bs=1 seek=3000000 conv=notrunc 2>/dev/null; ln a d; mkdir Z.app; cp a Z.app/e")
+        let roots: Vec<str> = [r.clone()]
+        let sets = duplicates(walk_roots(roots, 4u64)?.big)
+        assert sets.len() == 1u64
+        assert sets[0].len() == 2u64
+    }
+}
+
+test "alike pictures share a fingerprint and different ones do not" {
+    let one: Vec<u8> = []; let two: Vec<u8> = []; let far: Vec<u8> = []
+    for y in 0..64u64 { for x in 0..72u64 {
+        let v = ((x * 7u64 + y * 13u64 + (x / 9u64) * (y / 5u64) * 11u64) % 200u64).to_u8()
+        let f = ((x * 3u64 + (y / 8u64) * 97u64 + (x / 6u64) * 71u64) % 250u64).to_u8()
+        for c in 0..3u64 { one.push(v); two.push(v + 3u8); far.push(f) }
+        one.push(255u8); two.push(255u8); far.push(255u8)
+    } }
+    let a = fingerprint(image.Image { w: 72u32, h: 64u32, pixels: one })?
+    let b = fingerprint(image.Image { w: 72u32, h: 64u32, pixels: two })?
+    let c = fingerprint(image.Image { w: 72u32, h: 64u32, pixels: far })?
+    assert apart(a, b) <= 4u64
+    assert apart(a, c) > 4u64
+}
+
+priv fn window_with(move lines: Vec<Line>) -> Ui {
+    let s = Ui { look: look_for(false), home: "/Users/x", page: Page.Clutter }
+    for f in 0..FEEDS { s.ready.push(false); s.busy.push(false); s.want.push(false); s.lines.push([]) }
+    s.lines[LARGE] = move lines
+    s
+}
+
+test "window picks, unpicks and removes only after review" {
+    let s = window_with([Line { head: "", name: "a", note: "", bytes: 5u64, verb: "trash", arg: "/Users/x/a" }, Line { head: "", name: "b", note: "", bytes: 7u64, verb: "trash", arg: "/Users/x/b" }])
+    let c = ui.Cmds.new<Msg>()
+    update_window(mut s, .Toggle(0u64), mut c)
+    update_window(mut s, .Toggle(1u64), mut c)
+    assert s.picks.len() == 2u64 && weight_of(s) == 12u64
+    update_window(mut s, .Toggle(0u64), mut c)
+    assert s.picks.len() == 1u64 && s.picks[0].arg == "/Users/x/b"
+    update_window(mut s, .Remove, mut c)
+    assert s.act.is_empty() && s.step == Step.Browse
+    update_window(mut s, .Review, mut c)
+    assert s.act.is_empty()
+    update_window(mut s, .Remove, mut c)
+    assert s.act.len() == 1u64 && s.step == Step.Working
+    update_window(mut s, .Go(Page.Junk), mut c)
+    assert s.page == Page.Clutter
+}
+
+test "files that belong to apps cannot be picked" {
+    let s = window_with([])
+    assert take_feed(mut s, LARGE, "[{\"path\":\"/Users/x/.codex/history.sqlite\",\"bytes\":9},{\"path\":\"/Users/x/Documents/film.mov\",\"bytes\":3},{\"path\":\"/Users/x/Library/Metadata/kg\",\"bytes\":8}]")
+    assert s.lines[LARGE].len() == 3u64
+    for l in s.lines[LARGE] { assert (l.verb == "trash") == (l.name == "film.mov") }
+    assert !take_feed(mut s, LARGE, "not json")
+    assert s.lines[LARGE].len() == 3u64
+}
+
+test "dates and first letters read plainly" {
+    let now = 1_798_000_000_000_000_000i64
+    assert said(now, now) == "December 23" && said(0i64, now).is_empty()
+    assert said(1_700_000_000_000_000_000i64, now) == "November 14, 2023"
+    assert zone("-0800") == 0i64 - 28_800_000_000_000i64 && zone("+0530") == 19_800_000_000_000i64
+    assert capital("open files") == "Open files" && capital("") == ""
+}
+
+test "only caches made again can be cleared" {
+    assert clears("App caches") && !clears("Mail") && !clears("Claude Code chats") && !clears("Trash")
+}
+
+test "busy apps are read from the last sample and joined by app" {
+    let top = "CPU usage: 1.0% idle\nPID %CPU MEM COMMAND\n7 90.0 1M a\nCPU usage: 9.0% idle\nPID %CPU MEM COMMAND\n7 40.0 100M+ Foo\n8 8.0 1G Foo Helper\n9 1.6 500K- top\n0 16.0 23M kernel_task\n"
+    let ps = "7 /Applications/Foo.app/Contents/MacOS/Foo\n8 /Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper\n"
+    let apps = by_app(top, ps, 8u64)
+    assert apps.len() == 2u64
+    assert apps[0].name == "Foo" && apps[0].path == "/Applications/Foo.app" && apps[0].tenths == 60u64
+    assert apps[0].bytes == 100u64 * 1048576u64 + 1073741824u64
+    assert apps[1].name == "macOS itself" && apps[1].tenths == 20u64
+}

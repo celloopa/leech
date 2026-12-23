@@ -1,0 +1,101 @@
+/// What is using the processor and memory right now, by app. The menu bar item asks for this each time it opens.
+namespace leech
+
+/// `rest_tenths` is what the five listed do not explain: smaller apps, and short tasks that ended before they were counted.
+@derive(std.Json)
+pub struct Busy { processor: Vec<App>, memory: Vec<App>, processor_percent: u64, rest_tenths: u64, memory_free_percent: u64 }
+
+/// `tenths` is a share of the whole Mac's processor, in tenths of a percent.
+@derive(std.Json)
+pub struct App { name: str, path: str, tenths: u64, bytes: u64 }
+
+/// "868M+" as bytes.
+pub fn size_of(text: str) -> u64 {
+    let n = 0u64; let i = 0u64
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { n = n * 10u64 + (text.byte(i) - 48u8).to_u64(); i = i + 1u64 }
+    if i >= text.len() { return n }
+    let c = text.byte(i)
+    if c == 75u8 { n * 1024u64 } else if c == 77u8 { n * 1048576u64 } else if c == 71u8 { n * 1073741824u64 } else { n }
+}
+
+/// "16.4" in tenths.
+pub fn tenths_of(text: str) -> u64 {
+    let dot = text.find(".") ?? return (text.parse_u64() catch { _ => return 0u64 }) * 10u64
+    let whole = text[0..dot].parse_u64() catch { _ => return 0u64 }
+    whole * 10u64 + (if dot + 1u64 < text.len() { (text.byte(dot + 1u64) - 48u8).to_u64() } else { 0u64 })
+}
+
+/// macOS's own workers, in words that say what they do.
+priv fn plain(name: str) -> str {
+    if name == "WindowServer" { return "Drawing the screen (macOS)" }
+    if name == "kernel_task" { return "macOS itself" }
+    if name == "mds_stores" || name == "mds" || name == "mdworker_shared" { return "Spotlight indexing" }
+    if name == "VTDecoderXPCService" { return "Playing video (macOS)" }
+    if name == "coreaudiod" { return "Sound (macOS)" }
+    if name == "AXVisualSupportAgent" { return "Accessibility (macOS)" }
+    if name == "TGOnDeviceInferenceProviderService" { return "On-device AI (macOS)" }
+    if name == "screencapture" { return "Taking a screenshot" }
+    if name == "backupd" { return "Time Machine" }
+    name.clone()
+}
+
+/// Joins `top`'s last sample with each process's path from `ps`. `cores` turns shares of one core into shares of the Mac.
+pub fn by_app(top: str, ps: str, cores: u64) -> Vec<App> {
+    let paths = std.Map.new<str, str>()
+    for line in ps.lines() {
+        let t = line.trim().clone()
+        let gap = t.find(" ") ?? continue
+        paths.insert(t[0..gap].clone(), t[gap + 1u64..t.len()].trim().clone())
+    }
+    let last = 0u64; let n = 0u64
+    for line in top.lines() { if line.starts_with("PID") { last = n }; n = n + 1u64 }
+    let apps: Vec<App> = []
+    let at = std.Map.new<str, u64>()
+    n = 0u64
+    for line in top.lines() {
+        n = n + 1u64
+        if n <= last + 1u64 { continue }
+        let w: Vec<str> = []
+        for p in line.split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+        if w.len() < 4u64 || w[3] == "top" { continue }
+        let path = paths.get_cloned(w[0]) ?? w[3].clone()
+        let name = plain(app_of(path.clone()))
+        let cut = path.find(".app/") ?? path.len()
+        let home = if cut < path.len() { path[0..cut + 4u64].clone() } else { "" }
+        let cpu = tenths_of(w[1]); let bytes = size_of(w[2])
+        if at.get_cloned(name) is .Some(i) { apps[i].tenths = apps[i].tenths + cpu; apps[i].bytes = apps[i].bytes + bytes }
+        else { at.insert(name.clone(), apps.len()); apps.push(App { name, path: home, tenths: cpu, bytes }) }
+    }
+    for i in 0..apps.len() { apps[i].tenths = apps[i].tenths / cores }
+    apps
+}
+
+priv fn first_five(apps: Vec<App>) -> Vec<App> {
+    let out: Vec<App> = []
+    for i in 0..apps.len() { if i < 5u64 { out.push(apps[i].clone()) } }
+    out
+}
+
+pub fn busy_now() -> Busy needs { std.sys.Process } {
+    let top = ask("/usr/bin/top", ["-l", "2", "-s", "1", "-stats", "pid,cpu,mem,command"])
+    let cores = ask("/usr/sbin/sysctl", ["-n", "hw.ncpu"]).trim().parse_u64() catch { _ => 1u64 }
+    let apps = by_app(top, ask("/bin/ps", ["-axo", "pid=,comm="]), cores)
+    let idle = 100u64
+    for l in top.lines() {
+        if !l.starts_with("CPU usage:") { continue }
+        for part in l.split(",") { if part.contains("% idle") { idle = tenths_of(part.trim().split("%")[0].clone()) / 10u64 } }
+    }
+    apps.sort_by(|a: App, b: App| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    let memory = first_five(apps)
+    apps.sort_by(|a: App, b: App| -> std.Ordering { b.tenths.cmp(a.tenths) })
+    let five = first_five(apps)
+    let listed = 0u64
+    for a in five { listed = listed + a.tenths }
+    let all = (100u64 - idle) * 10u64
+    Busy { processor: five, memory, rest_tenths: if all > listed { all - listed } else { 0u64 }, processor_percent: 100u64 - idle, memory_free_percent: ask("/usr/sbin/sysctl", ["-n", "kern.memorystatus_level"]).trim().parse_u64() catch { _ => 0u64 } }
+}
+
+/// The menu bar item, in `menu.m`.
+pub extern service Bar {
+    fn run() = "leech_menu_run"
+}

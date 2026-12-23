@@ -1,0 +1,84 @@
+namespace leech
+
+@derive(std.Json)
+pub struct Receipt { path: str, bytes: u64, removed: bool, note: str, at_ns: i64 }
+
+/// Every path some process of this user has open, or `.None` when that cannot be learned.
+pub fn open_paths() -> Option<Vec<str>> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    for a in ["-w", "-n", "-P", "-F", "n"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 60_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    if out.timed_out || out.stdout.len() < 100u64 { return .None }
+    let paths: Vec<str> = []
+    for line in out.stdout.lines() {
+        if line.starts_with("n/") { paths.push(line[1..line.len()].clone()) }
+    }
+    if paths.is_empty() { .None } else { .Some(paths) }
+}
+
+/// Looks at one item again just before removal. `.Some(reason)` means leave it.
+pub fn refuse(it: Item, named: bool, open: Vec<str>, now_ns: i64) -> Option<str>
+needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    if within(it.path, "${std.sys.Env.var("HOME") ?? ""}/.config") { return .Some("settings, keys or passwords live there") }
+    if it.verdict != "old" {
+        if !named { return .Some("not marked old") }
+        if it.verdict != "look" || !(it.kind == "deps" || it.kind == "cache") { return .Some("only caches and installed packages can be removed by name") }
+    }
+    let real = std.sys.Fs.resolve(it.path) catch { _ => return .Some("already gone") }
+    if real != it.path { return .Some("its path goes through a link") }
+    let st = std.sys.Fs.stat(it.path) catch { _ => return .Some("already gone") }
+    if st.kind != std.sys.FileKind.Dir || st.inode != it.inode { return .Some("replaced since the scan") }
+    let roots: Vec<str> = [it.path.clone()]
+    let again = walk_roots(roots, 4u64) catch { _ => return .Some("could not be read again") }
+    if again.items.len() != 1u64 || again.items[0].path != it.path || again.items[0].kind != it.kind { return .Some("no longer looks like the same thing") }
+    if again.items[0].newest_ns != it.newest_ns || again.items[0].files != it.files { return .Some("changed since the scan") }
+    if !again.precious[0].is_empty() { return .Some("holds ${again.precious[0]}") }
+    if it.verdict == "old" {
+        let ks = std.sys.Fs.stat(it.keeper) catch { _ => return .Some("the newer build is gone") }
+        if ks.kind != std.sys.FileKind.Dir || within(it.keeper, it.path) { return .Some("the newer build is gone") }
+        if now_ns - it.newest_ns < BUSY_NS { return .Some("changed in the last 15 minutes") }
+    }
+    for p in open { if within(p, it.path) { return .Some("a running program has it open") } }
+    git_holds(it.path)
+}
+
+/// Removes one folder, several of its children at a time.
+pub fn remove(path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let parts: Vec<str> = []
+    for a in std.sys.Fs.list(path)? {
+        if a.kind != std.sys.FileKind.Dir { continue }
+        let mid = "$path/${a.name}"
+        for b in std.sys.Fs.list(mid)? {
+            if b.kind == std.sys.FileKind.Dir { parts.push("$mid/${b.name}") }
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let _done = std.tasks.run_workers<u64>(4u64, |_k: u64| -> u64 {
+        let n = 0u64
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= parts.len() { break }
+            // A failure here comes back from the whole-folder removal below.
+            std.sys.Fs.remove_tree(parts[i]) catch { _ => () }
+            n = n + 1u64
+        }
+        n
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    std.sys.Fs.remove_tree(path)?
+}
+
+/// Bytes free on the disk that holds `path`.
+pub fn free_bytes(path: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/df")
+    std.sys.arg(mut cmd, "-Pk"); std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run(cmd) catch { _ => return 0u64 }
+    let words: Vec<str> = []
+    for line in out.stdout.lines() {
+        if !line.starts_with("/") { continue }
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    }
+    if words.len() < 4u64 { return 0u64 }
+    (words[3].parse_u64() catch { _ => return 0u64 }) * 1024u64
+}

@@ -1,0 +1,129 @@
+namespace leech
+
+/// A build written to this recently may still be running.
+priv const BUSY_NS: i64 = 900_000_000_000i64
+
+/// Names too common to prove that two builds are the same project.
+priv fn generic(name: str) -> bool {
+    let n = name
+    n == "app" || n == "web" || n == "main" || n == "server" || n == "cli" || n == "client" || n == "hello"
+        || n == "demo" || n == "example" || n == "test" || n == "my-app" || n == "frontend" || n == "backend" || n == "site"
+}
+
+/// The text after `key` and up to the next quote, for the few fields read from manifests.
+priv fn quoted_after(body: str, key: str) -> str {
+    let at = body.find(key) ?? return ""
+    let rest = body[at + key.len()..body.len()].clone()
+    let open = rest.find("\"") ?? return ""
+    let tail = rest[open + 1u64..rest.len()].clone()
+    let shut = tail.find("\"") ?? return ""
+    tail[0..shut].clone()
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "" } }
+
+/// The project a build says it belongs to when it holds no finished product.
+priv fn manifest_name(it: Item) -> str needs { std.sys.Fs } {
+    let up = parent_of(it.path)
+    if it.kind == "cargo" {
+        let body = read("$up/Cargo.toml")
+        let at = body.find("[package]") ?? return ""
+        return quoted_after(body[at..body.len()].clone(), "name")
+    }
+    if it.kind == "swiftpm" { return quoted_after(read("$up/Package.swift"), "name:") }
+    if it.kind == "nextjs" { return quoted_after(read("$up/package.json"), "\"name\":") }
+    if it.kind == "xcode" {
+        let body = read("${it.path}/info.plist")
+        let at = body.find("<key>WorkspacePath</key>") ?? return ""
+        let rest = body[at..body.len()].clone()
+        let a = rest.find("<string>") ?? return ""
+        let tail = rest[a + 8u64..rest.len()].clone()
+        let b = tail.find("</string>") ?? return ""
+        let leaf = leaf_of(tail[0..b].clone())
+        let dot = leaf.find(".") ?? leaf.len()
+        return leaf[0..dot].clone()
+    }
+    ""
+}
+
+/// What git says about a folder: `.Some(reason)` when it must stay.
+pub fn git_holds(path: str) -> Option<str> needs { std.sys.Fs } {
+    let up = parent_of(path)
+    let answer: Option<str> = try {
+        let (repo, ix) = git.index.open_with(up, git.index.Options.all())?
+        let rel = "${repo.prefix}${leaf_of(path)}"
+        if ix.has_dir_prefix(rel) { .Some("git tracks files inside it") } else { .None }
+    } catch {
+        git.index.Error.NotARepo => .None,
+        // A worktree whose main repository is gone: no index is left to read.
+        git.index.Error.BadGitFile => .None,
+        git.index.Error.TooShort { .. } => .Some("its git index could not be read"),
+        std.sys.IoError { .. } => .Some("its git index could not be read"),
+        _ => .Some("its git index could not be read"),
+    }
+    answer
+}
+
+priv fn root_of(mut up: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while up[r] != r { r = up[r] }
+    let c = i
+    while up[c] != r { let n = up[c]; up[c] = r; c = n }
+    r
+}
+
+/// Decides every item. Only a build with a newer finished build of the same project becomes `old`.
+pub fn judge(mut w: Walked, now_ns: i64) needs { std.sys.Fs } {
+    let n = w.items.len()
+    let up: Vec<u64> = []
+    let finished: Vec<bool> = []
+    let owner = std.Map.new<str, u64>()
+    for i in 0..n {
+        up.push(i)
+        finished.push(w.names[i].len() > 0u64 || w.built[i])
+    }
+    for i in 0..n {
+        let kind = w.items[i].kind.clone()
+        if kind == "deps" || kind == "cache" { continue }
+        if w.names[i].is_empty() {
+            let m = manifest_name(w.items[i])
+            if !m.is_empty() { w.names[i].push(m) }
+        }
+        w.names[i].sort()
+        let joined = ""
+        for name in w.names[i] { joined = if joined.is_empty() { name.clone() } else { "$joined, $name" } }
+        w.items[i].project = joined
+        for name in w.names[i] {
+            if generic(name) { continue }
+            let key = "$kind/$name"
+            if owner.get_cloned(key) is .Some(j) {
+                let a = root_of(mut up, i); let b = root_of(mut up, j)
+                if a != b { up[a] = b }
+            } else { owner.insert(key, i) }
+        }
+    }
+    let best: Vec<u64> = Vec.filled<u64>(n, std.u64.MAX)
+    for i in 0..n {
+        let r = root_of(mut up, i)
+        let b = best[r]
+        if b == std.u64.MAX { best[r] = i; continue }
+        let newer = w.items[i].newest_ns > w.items[b].newest_ns
+        if finished[i] == finished[b] { if newer { best[r] = i } } else if finished[i] { best[r] = i }
+    }
+    for i in 0..n {
+        let kind = w.items[i].kind.clone()
+        let days = if now_ns > w.items[i].newest_ns { (now_ns - w.items[i].newest_ns) / 86_400_000_000_000i64 } else { 0i64 }
+        if kind == "deps" { w.items[i].why = "installed packages, last changed $days days ago; reinstall brings them back"; continue }
+        if kind == "cache" { w.items[i].why = "cache, last changed $days days ago; its own tool refills it"; continue }
+        let b = best[root_of(mut up, i)]
+        if w.names[i].len() == 0u64 { w.items[i].why = "cannot tell which project it belongs to"; continue }
+        if b == i { w.items[i].verdict = "keep"; w.items[i].why = "newest build of this project"; continue }
+        if w.items[i].newest_ns >= w.items[b].newest_ns { w.items[i].why = "newer than the last finished build but not finished"; continue }
+        if now_ns - w.items[i].newest_ns < BUSY_NS { w.items[i].verdict = "keep"; w.items[i].why = "changed in the last 15 minutes"; continue }
+        if !w.precious[i].is_empty() { w.items[i].why = "holds ${w.precious[i]}, which a rebuild may not bring back"; continue }
+        if git_holds(w.items[i].path) is .Some(reason) { w.items[i].verdict = "keep"; w.items[i].why = reason; continue }
+        w.items[i].verdict = "old"
+        w.items[i].why = "a newer build of this project exists"
+        w.items[i].keeper = w.items[b].path.clone()
+    }
+}

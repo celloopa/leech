@@ -1,0 +1,83 @@
+namespace leech
+
+/// Why a path may not be moved to the Trash, or `.None`.
+pub fn protected(path: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .Some("not a full path") }
+    let real = std.sys.Fs.resolve(path) catch { _ => return .Some("not found") }
+    if real != path { return .Some("its path goes through a link") }
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return .Some("not found") }
+    let never = never_open(home) catch { _ => return .Some("the never-open list cannot be read") }
+    if inside_closed(path, never) { return .Some("a folder Leech never opens") }
+    let in_home = within(path, home) && path != home
+    let app = path.starts_with("/Applications/") && path.ends_with(".app")
+    if !in_home && !app { return .Some("outside your home folder and Applications") }
+    if in_home && parent_of(path) == home { return .Some("a main folder of your home; name something inside it") }
+    if in_home && parent_of(path) == "$home/Library" { return .Some("a main Library folder; name something inside it") }
+    for d in ["$home/.ssh", "$home/.gnupg", "$home/.config", "$home/Library/Keychains", "$home/.Trash"] { if within(path, d) { return .Some("settings, keys or passwords live there") } }
+    if std.sys.Fs.exists("$path/.git") catch { _ => true } { return .Some("a git project; check for unsaved work and remove it yourself") }
+    .None
+}
+
+/// Finder moves what belongs to the system, and asks for the password in macOS's own window. Leech never sees it.
+/// The path is handed over as data, not written into the script.
+const FINDER: str = r#"on run argv
+try
+with timeout of 900 seconds
+tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)
+end timeout
+return "ok"
+on error number n
+return n as text
+end try
+end run"#
+
+/// Why Finder left something, from its error number.
+pub fn finder_said(answer: str) -> str {
+    let a = answer.trim()
+    if a == "-128" { return "you closed the password window" }
+    if a == "-1743" { return "Leech may not ask Finder. Allow it in System Settings, Privacy & Security, Automation" }
+    "Finder could not move it. Try dragging it to the Trash yourself"
+}
+
+/// Moves each path to the Trash, or only says it would. Returns how many were left. `ask_first` lets macOS ask for a password.
+pub fn to_trash(paths: Vec<str>, apply: bool, ask_first: bool) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let h = std.sys.Env.var("HOME") ?? return paths.len()
+    let open = open_paths() ?? { std.sys.Stdio.eprintln("leech: cannot tell which files are open, so nothing was moved"); return paths.len() }
+    let left = 0u64; let total = 0u64
+    for p in paths {
+        let why = ""
+        if protected(p, h) is .Some(reason) { why = reason }
+        if why.is_empty() { for o in open { if within(o, p) { why = "a running program has it open; quit it first"; break } } }
+        if !why.is_empty() { say("left  $p: $why"); left = left + 1u64; continue }
+        let st = std.sys.Fs.stat(p) catch { _ => { left = left + 1u64; continue } }
+        let bytes = st.len
+        if st.kind == std.sys.FileKind.Dir {
+            let one: Vec<str> = [p.clone()]
+            let w = walk_all(one, 4u64, true) catch { _ => { say("left  $p: could not be read"); left = left + 1u64; continue } }
+            bytes = w.bytes
+        }
+        if !apply { say("would move to Trash  ${human(bytes)}  $p"); total = total + bytes; continue }
+        let _ = ask("/usr/bin/trash", [p.clone()])
+        if std.sys.Fs.exists(p) catch { _ => true } {
+            let reason = if ask_first { finder_said(ask("/usr/bin/osascript", ["-e", FINDER.clone(), p.clone()])) } else { "it belongs to the system. Add --ask to let Finder ask for your password" }
+            if std.sys.Fs.exists(p) catch { _ => true } { say("left  $p: $reason"); left = left + 1u64; continue }
+        }
+        say("moved to Trash  ${human(bytes)}  $p"); total = total + bytes
+        if !record(Receipt { path: p.clone(), bytes, removed: true, note: "moved to Trash", at_ns: std.sys.Clock.wall().ns }) { return left + 1u64 }
+    }
+    say(if apply { "${human(total)} moved; the space comes back when the Trash is emptied" } else { "${human(total)} would move; add --apply to do it" })
+    left
+}
+
+/// Adds one line to the receipts. `false` when it could not be saved.
+pub fn record(r: Receipt) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let log = "${state_dir()}/receipts.jsonl"
+    let saved: bool = try {
+        std.sys.Fs.make_dir_all(state_dir())?
+        let old = if std.sys.Fs.exists(log)? { std.sys.Fs.read_text(log)? } else { "" }
+        std.sys.Fs.write_atomic(log, "$old${std.json.encode<Receipt>(r)}\n")?
+        true
+    } catch { _ => false }
+    if !saved { std.sys.Stdio.eprintln("leech: the receipt could not be saved, so stopping here") }
+    saved
+}

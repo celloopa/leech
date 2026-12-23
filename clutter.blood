@@ -1,0 +1,135 @@
+namespace leech
+
+/// Files that belong to an app, a game, a repository or a library, where a copy is not clutter.
+pub fn inner_file(path: str) -> bool {
+    for part in [".app/", "/.git/", "/Library/", ".photoslibrary/", ".musiclibrary/", ".logicx/", ".band/", ".framework/", "/node_modules/", "/.t3/", "/.codex/", "/.claude/", "/.stversions/", ".xcodeproj/", "/.rustup/", "/.cargo/"] {
+        if path.contains(part) { return true }
+    }
+    false
+}
+
+/// A hash of the whole file, read in pieces, or `0` when it can't be read.
+priv fn digest(path: str, limit: u64) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => return 0u64 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = 1u64; let at = 0u64
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, at, 1_048_576u64, mut buf) catch { _ => return 0u64 }
+        if n == 0u64 { break }
+        h = std.hash.wyhash(buf.view_of(), h)
+        at = at + n
+        if at >= limit { break }
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Sets of files with identical contents, largest waste first. The oldest is first in each set.
+pub fn duplicates(files: Vec<File>) -> Vec<Vec<File>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let pool: Vec<File> = []
+    for f in files { if !inner_file(f.path) { pool.push(f.clone()) } }
+    pool.sort_by(|a: File, b: File| -> std.Ordering { b.size.cmp(a.size) })
+    // Same size first, then the first megabyte, then everything.
+    for limit in [1_048_576u64, std.u64.MAX] {
+        let same: Vec<File> = []
+        for i in 0..pool.len() {
+            let left = i > 0u64 && pool[i - 1u64].size == pool[i].size
+            let right = i + 1u64 < pool.len() && pool[i + 1u64].size == pool[i].size
+            if left || right { same.push(pool[i].clone()) }
+        }
+        let hashes = std.tasks.par_map_dynamic<File, u64>(same, 1u64, |f: File| -> u64 { digest(f.path, limit) })
+        let count = std.Map.new<str, u64>()
+        for i in 0..same.len() { let k = "${same[i].size}/${hashes[i]}"; count.insert(k.clone(), (count.get_cloned(k) ?? 0u64) + 1u64) }
+        let kept: Vec<File> = []
+        let keys: Vec<str> = []
+        for i in 0..same.len() {
+            let k = "${same[i].size}/${hashes[i]}"
+            if hashes[i] != 0u64 && (count.get_cloned(k) ?? 0u64) > 1u64 { kept.push(same[i].clone()); keys.push(k) }
+        }
+        pool = kept
+        if limit == std.u64.MAX {
+            let at = std.Map.new<str, u64>()
+            let sets: Vec<Vec<File>> = []
+            for i in 0..pool.len() {
+                if at.get_cloned(keys[i]) is .Some(j) {
+                    // Two names of one file waste nothing.
+                    let twin = false
+                    for x in sets[j] { if x.ino == pool[i].ino { twin = true } }
+                    if !twin { sets[j].push(pool[i].clone()) }
+                } else { at.insert(keys[i].clone(), sets.len()); sets.push([pool[i].clone()]) }
+            }
+            let out: Vec<Vec<File>> = []
+            for s in sets {
+                if s.len() < 2u64 { continue }
+                let t: Vec<File> = []
+                for f in s { t.push(f.clone()) }
+                t.sort_by(|a: File, b: File| -> std.Ordering { a.mtime_ns.cmp(b.mtime_ns) })
+                out.push(t)
+            }
+            out.sort_by(|a: Vec<File>, b: Vec<File>| -> std.Ordering { (b[0].size * (b.len() - 1u64)).cmp(a[0].size * (a.len() - 1u64)) })
+            return out
+        }
+    }
+    []
+}
+
+/// 64 yes-or-no answers to "is this spot darker than the one beside it". Alike pictures agree.
+pub fn fingerprint(pic: image.Image) -> u64 fails { image.Error } {
+    let small = image.resize(pic, 9u32, 8u32)?
+    let bits = 0u64
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let a = (y * 9u64 + x) * 4u64; let b = a + 4u64
+            let p = small.pixels[a].to_u64() * 3u64 + small.pixels[a + 1u64].to_u64() * 6u64 + small.pixels[a + 2u64].to_u64()
+            let q = small.pixels[b].to_u64() * 3u64 + small.pixels[b + 1u64].to_u64() * 6u64 + small.pixels[b + 2u64].to_u64()
+            bits = bits << 1u64
+            if p < q { bits = bits | 1u64 }
+        }
+    }
+    bits
+}
+
+priv fn apart(a: u64, b: u64) -> u64 {
+    let x = a ^ b; let n = 0u64
+    while x != 0u64 { x = x & (x - 1u64); n = n + 1u64 }
+    n
+}
+
+priv fn picture(path: str) -> bool {
+    let p = lower(path)
+    p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".png") || p.ends_with(".webp") || p.ends_with(".gif") || p.ends_with(".bmp")
+}
+
+/// Every picture under `dir`, two folders deep.
+priv fn pictures(dir: str, depth: u64, never: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        let p = "$dir/${e.name}"
+        if e.kind == std.sys.FileKind.Dir {
+            if depth > 0u64 && !e.name.starts_with(".") && !off_limits(p, e.name, never) && !e.name.contains(".") { pictures(p, depth - 1u64, never, mut out) }
+        } else if e.kind == std.sys.FileKind.File && picture(e.name) { out.push(p) }
+    }
+}
+
+/// Sets of pictures that look nearly the same.
+pub fn similar(dirs: Vec<str>, never: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for d in dirs { if !inside_closed(std.sys.Fs.resolve(d) catch { _ => continue }, never) { pictures(d, 2u64, never, mut paths) } }
+    let marks = std.tasks.par_map_dynamic<str, (u64, bool)>(paths, 1u64, |p: str| -> (u64, bool) {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(p, 40_000_000u64) catch { _ => return (0u64, false) }
+        let print = try { let pic = image.decode(raw.view_of(), image.Caps.default())?; fingerprint(pic)? } catch { _ => return (0u64, false) }
+        // A flat picture has almost no edges, and would match every other flat one.
+        let ones = apart(print, 0u64)
+        (print, ones > 6u64 && ones < 58u64)
+    })
+    let used: Vec<bool> = Vec.filled<bool>(paths.len(), false)
+    let out: Vec<Vec<str>> = []
+    for i in 0..paths.len() {
+        if used[i] || !marks[i].1 { continue }
+        let set: Vec<str> = [paths[i].clone()]
+        for j in i + 1u64..paths.len() {
+            if !used[j] && marks[j].1 && apart(marks[i].0, marks[j].0) <= 4u64 { set.push(paths[j].clone()); used[j] = true }
+        }
+        if set.len() > 1u64 { out.push(set) }
+    }
+    out
+}

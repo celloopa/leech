@@ -1,0 +1,53 @@
+/// Runs this program's own looking commands in the background for the window, and keeps their last answers on disk
+/// so the window opens with something to show.
+namespace leech
+
+pub const HEALTH: u64 = 0u64
+pub const JUNK: u64 = 1u64
+pub const BUILDS: u64 = 2u64
+pub const LOGIN: u64 = 3u64
+pub const APPS: u64 = 4u64
+pub const UPDATES: u64 = 5u64
+pub const LEFTOVERS: u64 = 6u64
+pub const PACKAGES: u64 = 7u64
+pub const LARGE: u64 = 8u64
+pub const COPIES: u64 = 9u64
+pub const ALIKE: u64 = 10u64
+pub const DOWNLOADS: u64 = 11u64
+pub const MAP: u64 = 12u64
+pub const SPEED: u64 = 13u64
+pub const FEEDS: u64 = 14u64
+
+/// The command behind each feed.
+pub fn feed_words(f: u64, home: str) -> Vec<str> {
+    if f == HEALTH { return ["health"] }
+    if f == JUNK { return ["junk"] }
+    if f == BUILDS { return ["scan"] }
+    if f == LOGIN { return ["login"] }
+    if f == APPS { return ["apps"] }
+    if f == UPDATES { return ["updates"] }
+    if f == LEFTOVERS { return ["leftovers"] }
+    if f == PACKAGES { return ["packages"] }
+    if f == LARGE { return ["large"] }
+    if f == COPIES { return ["duplicates"] }
+    if f == ALIKE { return ["similar"] }
+    if f == DOWNLOADS { return ["downloads"] }
+    if f == MAP { return ["map", home.clone()] }
+    ["speed"]
+}
+
+pub fn feed_file(f: u64) -> str needs { std.sys.Env } { "${state_dir()}/window/$f.json" }
+
+/// Starts `args` of this program detached. Its answer lands in `out`; `out.busy` exists while it runs.
+pub fn start_job(args: Vec<str>, out: str, json: bool) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let me = std.sys.Process.self_path() catch { _ => return false }
+    let ok = try { std.sys.Fs.make_dir_all(parent_of(out))?; std.sys.Fs.write_atomic("$out.busy", "")?; true } catch { _ => false }
+    if !ok { return false }
+    let c = std.sys.command("/bin/sh")
+    let script = "out=\"$$1\"; shift; { if /usr/sbin/taskpolicy -c utility \"$$@\" > \"$$out.new\"; then mv \"$$out.new\" \"$$out\"; fi; rm -f \"$$out.busy\"; } </dev/null >/dev/null 2>&1 &"
+    for a in ["-c", script, "sh", out.clone(), me] { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    if json { std.sys.arg(mut c, "--json") }
+    let r = std.sys.Process.run_status(c) catch { _ => return false }
+    r.status == (std.sys.Exit.Code { code: 0u8 })
+}

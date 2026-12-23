@@ -1,0 +1,123 @@
+namespace leech
+
+/// One background job. `mine` jobs live in the home folder and can be switched off without a password.
+@derive(std.Json)
+pub struct Job2 { label: str, file: str, program: str, mine: bool, running: bool, broken: bool, off: bool }
+
+priv fn plist(file: str, key: str) -> str needs { std.sys.Process } {
+    ask("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-o", "-", file.clone()]).trim().clone()
+}
+
+pub fn jobs() -> Vec<Job2> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    let files: Vec<str> = []
+    for d in ["$h/Library/LaunchAgents", "/Library/LaunchAgents", "/Library/LaunchDaemons"] {
+        for f in std.sys.Fs.list(d) catch { _ => [] } { if f.name.ends_with(".plist") { files.push("$d/${f.name}") } }
+    }
+    let loaded = ask("/bin/launchctl", ["list"])
+    let uid = ask("/usr/bin/id", ["-u"]).trim().clone()
+    let disabled = ask("/bin/launchctl", ["print-disabled", "gui/$uid"])
+    std.tasks.par_map_dynamic<str, Job2>(files, 1u64, |f: str| -> Job2 {
+        let label = plist(f, "Label")
+        if label.is_empty() { let leaf = leaf_of(f); label = leaf[0..leaf.len() - 6u64].clone() }
+        let program = plist(f, "Program")
+        if program.is_empty() { program = plist(f, "ProgramArguments.0") }
+        let running = false
+        for l in loaded.lines() { if l.ends_with("\t$label") && !l.starts_with("-") { running = true } }
+        let broken = program.starts_with("/") && !(std.sys.Fs.exists(program) catch { _ => true })
+        let off = disabled.contains("\"$label\" => disabled")
+        Job2 { label, file: f.clone(), program, mine: within(f, h), running, broken, off }
+    })
+}
+
+pub fn login_items() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for p in ask("/usr/bin/osascript", ["-e", "tell application \"System Events\" to get the name of every login item"]).trim().split(", ") { if !p.is_empty() { out.push(p.clone()) } }
+    out
+}
+
+/// Upkeep this tool can start. `admin` ones ask for the Mac password in macOS's own window.
+pub struct Chore { name: str, title: str, why: str, program: str, args: Vec<str>, admin: bool }
+
+pub fn chores() -> Vec<Chore> {
+    [
+        Chore { name: "brew", title: "Tidy Homebrew", why: "Removes old downloads and versions", program: "/opt/homebrew/bin/brew", args: ["cleanup"], admin: false },
+        Chore { name: "previews", title: "Rebuild Quick Look", why: "Helps when Finder previews are blank or old", program: "/usr/bin/qlmanage", args: ["-r", "cache"], admin: false },
+        Chore { name: "dns", title: "Clear the DNS cache", why: "Helps when one site will not load", program: "/usr/bin/dscacheutil", args: ["-flushcache"], admin: true },
+        Chore { name: "spotlight", title: "Rebuild Spotlight", why: "Helps when search misses files. Search is slow while it runs", program: "/usr/bin/mdutil", args: ["-E", "/"], admin: true },
+        Chore { name: "simulators", title: "Remove stranded simulators", why: "Deletes simulator phones whose iOS version is gone", program: "/usr/bin/xcrun", args: ["simctl", "delete", "unavailable"], admin: false },
+    ]
+}
+
+@derive(std.Json)
+pub struct Vitals {
+    disk_free: u64, disk_total: u64, memory_free_percent: u64, memory_level: str, swap_used: str,
+    battery: str, load_percent: u64, down_bytes: u64, up_bytes: u64, drives: Vec<str>, top_app: str, top_bytes: u64,
+}
+
+priv fn traffic() -> (u64, u64) needs { std.sys.Process } {
+    for l in ask("/usr/sbin/netstat", ["-ibn", "-I", "en0"]).lines() {
+        if !l.contains("<Link#") { continue }
+        let w: Vec<str> = []
+        for p in l.split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+        if w.len() >= 10u64 { return (w[6].parse_u64() catch { _ => 0u64 }, w[9].parse_u64() catch { _ => 0u64 }) }
+    }
+    (0u64, 0u64)
+}
+
+pub fn vitals() -> Vitals needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let (d0, u0) = traffic()
+    // `top` takes one second between its two samples, which is also the network sample.
+    let idle = 100u64
+    for l in ask("/usr/bin/top", ["-l", "2", "-n", "0", "-s", "1"]).lines() {
+        if !l.starts_with("CPU usage:") { continue }
+        for part in l.split(",") { if part.contains("% idle") { let p = part.trim().clone(); let dot = p.find(".") ?? p.find("%") ?? 0u64; idle = p[0..dot].parse_u64() catch { _ => 100u64 } } }
+    }
+    let (d1, u1) = traffic()
+    let total = 0u64
+    for l in ask("/bin/df", ["-Pk", "/System/Volumes/Data"]).lines() {
+        let w: Vec<str> = []
+        for p in l.split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+        if w.len() > 3u64 && w[0].starts_with("/") { total = (w[1].parse_u64() catch { _ => 0u64 }) * 1024u64 }
+    }
+    let level = ask("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]).trim().clone()
+    let batt = ask("/usr/bin/pmset", ["-g", "batt"])
+    let power = ""
+    for l in batt.lines() {
+        if !l.contains("InternalBattery") { continue }
+        let at = l.find("%") ?? continue
+        let tab = l.find("\t") ?? 0u64
+        let state = if l.contains("; discharging") { "on battery" } else if l.contains("; charging") { "charging" } else { "plugged in" }
+        power = "${l[tab..at].trim()}%, $state"
+    }
+    let hog = hogs()
+    let drives: Vec<str> = []
+    for e in std.sys.Fs.list("/Volumes") catch { _ => [] } { if e.kind == std.sys.FileKind.Dir { drives.push(e.name.clone()) } }
+    let swap = ask("/usr/sbin/sysctl", ["-n", "vm.swapusage"]).trim().clone()
+    let a = swap.find("used = ") ?? 0u64
+    let used = swap[a..swap.len()].trim().split(" ")
+    Vitals {
+        disk_free: free_bytes("/System/Volumes/Data"), disk_total: total,
+        memory_free_percent: ask("/usr/sbin/sysctl", ["-n", "kern.memorystatus_level"]).trim().parse_u64() catch { _ => 0u64 },
+        memory_level: if level == "1" { "normal" } else if level == "2" { "high" } else { "critical" },
+        swap_used: if used.len() > 2u64 { used[2].clone() } else { "" },
+        battery: power, load_percent: 100u64 - idle, top_app: if hog.is_empty() { "" } else { hog[0].path.clone() }, top_bytes: if hog.is_empty() { 0u64 } else { hog[0].bytes }, down_bytes: if d1 > d0 { d1 - d0 } else { 0u64 }, up_bytes: if u1 > u0 { u1 - u0 } else { 0u64 }, drives,
+    }
+}
+
+/// Internet speed in megabits per second, from macOS's own test.
+@derive(std.Json)
+pub struct Speed { down: u64, up: u64 }
+
+priv fn figure(text: str, key: str) -> u64 {
+    let at = text.find("\"$key\" : ") ?? return 0u64
+    let from = at + key.len() + 5u64
+    let to = from
+    while to < text.len() && text.byte(to) >= 48u8 && text.byte(to) <= 57u8 { to = to + 1u64 }
+    (text[from..to].parse_u64() catch { _ => 0u64 }) / 1_000_000u64
+}
+
+pub fn speed() -> Speed needs { std.sys.Process } {
+    let t = ask("/usr/bin/networkQuality", ["-c", "-s"])
+    Speed { down: figure(t, "dl_throughput"), up: figure(t, "ul_throughput") }
+}

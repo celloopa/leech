@@ -1,0 +1,76 @@
+namespace leech
+
+@derive(std.Json)
+pub struct Junk { group: str, name: str, path: str, bytes: u64, advice: str, clear: bool }
+
+/// Known places that fill up, by group. `safe` advice means its owner rebuilds it unasked.
+pub fn junk() -> Vec<Junk> needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    let spots: Vec<(str, str, str, str)> = [
+        ("System", "App caches", "$h/Library/Caches", "apps make these again. Open apps keep theirs"),
+        ("System", "Tool caches", "$h/.cache", "includes Codex runtimes, below. Some tools keep models here, so look inside first"),
+        ("System", "Logs", "$h/Library/Logs", "old records of what apps did"),
+        ("System", "npm downloads", "$h/.npm", "downloaded again when needed"),
+        ("System", "pnpm store", "$h/Library/pnpm", "run pnpm store prune in Terminal. Deleting it by hand breaks projects"),
+        ("System", "Bun downloads", "$h/.bun/install/cache", "downloaded again when needed"),
+        ("AI", "Claude Code chats", "$h/.claude/projects", "your past sessions, so Leech leaves them"),
+        ("AI", "Codex archived chats", "$h/.codex/archived_sessions", "your archived sessions, so Leech leaves them"),
+        ("AI", "Codex runtimes", "$h/.cache/codex-runtimes", "downloaded again when Codex needs them"),
+        ("AI", "Claude app", "$h/Library/Application Support/Claude", "the app's own data, so Leech leaves it"),
+        ("AI", "Ollama models", "$h/.ollama/models", "remove models in Ollama"),
+        ("AI", "Hugging Face models", "$h/.cache/huggingface", "downloaded again when needed"),
+        ("AI", "MacWhisper models", "$h/Library/Application Support/MacWhisper/models", "downloaded again when needed"),
+        ("AI", "ComfyUI", "$h/ComfyUI-Installs", "check for your own models and pictures first"),
+        ("Mail", "Mail attachments", "$h/Library/Containers/com.apple.mail/Data/Library/Mail Downloads", "attachments you opened. The mail keeps the original"),
+        ("Mail", "Mail", "$h/Library/Mail", "your mail, so Leech leaves it"),
+        ("Trash", "Trash", "$h/.Trash", "gone for good when emptied"),
+    ]
+    let out: Vec<Junk> = []
+    for s in spots {
+        if !(std.sys.Fs.exists(s.2) catch { _ => false }) { continue }
+        let one: Vec<str> = [s.2.clone()]
+        let w = walk_all(one, WORKERS, true) catch { _ => continue }
+        out.push(Junk { group: s.0.clone(), name: s.1.clone(), path: s.2.clone(), bytes: w.bytes, advice: s.3.clone(), clear: clears(s.1) })
+    }
+    out
+}
+
+/// The entries `clear_junk` may empty: things their owner makes or downloads again unasked.
+pub fn clears(name: str) -> bool {
+    for n in ["App caches", "Logs", "npm downloads", "Bun downloads", "Codex runtimes", "Hugging Face models"] { if n == name { return true } }
+    false
+}
+
+/// Empties one entry, item by item. Items a running program has open stay, and so do Apple's own caches.
+pub fn clear_junk(name: str, apply: bool) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    if !clears(name) { say("left  $name: not something Leech clears"); return 1u64 }
+    let dir = ""
+    for e in junk() { if e.name == name { dir = e.path.clone() } }
+    if dir.is_empty() { say("left  $name: not found"); return 1u64 }
+    let open = open_paths() ?? { say("left  $name: cannot tell which files are open"); return 1u64 }
+    let running = ask("/bin/ps", ["-axo", "comm="])
+    let gone = 0u64; let kept = 0u64
+    for e in std.sys.Fs.list(dir) catch { _ => { say("left  $name: could not be read"); return 1u64 } } {
+        let p = "$dir/${e.name}"
+        if name == "npm downloads" && e.name != "_cacache" && e.name != "_npx" { continue }
+        if e.name.starts_with("com.apple.") || e.name == "CloudKit" { continue }
+        if e.kind == std.sys.FileKind.Symlink { continue }
+        let busy = running.contains("$p/")
+        for o in open { if o == p || within(o, p) { busy = true; break } }
+        if busy { kept = kept + 1u64; continue }
+        let one: Vec<str> = [p.clone()]
+        let bytes = if e.kind == std.sys.FileKind.Dir {
+            let w = walk_all(one, 4u64, true) catch { _ => { kept = kept + 1u64; continue } }
+            if !w.skipped.is_empty() { kept = kept + 1u64; continue }
+            w.bytes
+        } else { (std.sys.Fs.stat(p) catch { _ => continue }).len }
+        if !apply { gone = gone + bytes; continue }
+        let ok = try { if e.kind == std.sys.FileKind.Dir { remove(p)? } else { std.sys.Fs.remove(p)? }; true } catch { std.sys.IoError { .. } => false }
+        if !ok { kept = kept + 1u64; continue }
+        gone = gone + bytes
+    }
+    if apply && !record(Receipt { path: dir.clone(), bytes: gone, removed: true, note: "cleared $name", at_ns: std.sys.Clock.wall().ns }) { return 1u64 }
+    if apply { say("bytes $gone") }
+    say("${if apply { "cleared" } else { "would clear" }}  ${human(gone)}  $name${if kept > 0u64 { "; $kept in use or never opened stayed" } else { "" }}")
+    0u64
+}

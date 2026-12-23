@@ -1,0 +1,433 @@
+namespace leech
+
+/// Listing buffer per worker. One `getattrlistbulk` call fills it with names and sizes together.
+priv const CHUNK: u64 = 131072u64
+/// Folders this many levels under a root get their own total in `places`.
+priv const PLACE_DEPTH: u32 = 4u32
+/// Files at least this large are listed one by one.
+priv const BIG: u64 = 1_000_000u64
+/// Depth given to a private folder: it is totalled, and nothing inside it is named.
+priv const QUIET: u32 = 1000u32
+priv const SF_DATALESS: u32 = 0x4000_0000u32
+priv const NO_SLOT: u64 = 0u64
+
+/// A folder waiting to be read. `slot` is the total its files count toward.
+priv struct Job { priv path: std.bytes.Bytes, priv slot: u64, priv depth: u32, priv item_depth: u32, priv ino: u64 }
+
+priv struct Slot {
+    priv id: u64,
+    priv parent: u64,
+    priv kind: Kind,
+    priv path: str,
+    priv ino: u64,
+    /// The folder's own names show a build that reached the end.
+    priv built: bool,
+}
+
+@derive(Copy)
+priv struct Sum { priv bytes: u64 = 0u64, priv files: u64 = 0u64, priv newest: i64 = 0i64 }
+
+/// A file with more than one name, settled after the walk so each is counted once.
+@derive(Copy)
+priv struct Link { priv ino: u64, priv slot: u64, priv size: u64, priv names: u32 }
+
+priv struct Found { priv slot: u64, priv name: str }
+
+/// One file worth naming.
+pub struct File { path: str, size: u64, mtime_ns: i64, ino: u64 }
+
+priv struct Out {
+    priv big: Vec<File>,
+    priv sums: Vec<Sum>,
+    priv slots: Vec<Slot>,
+    priv links: Vec<Link>,
+    /// Product names seen inside a build, which say what project it belongs to.
+    priv names: Vec<Found>,
+    /// Things inside a build that were not made to be thrown away.
+    priv precious: Vec<Found>,
+    priv skipped: Vec<str>,
+    priv unreadable: u64,
+}
+
+@derive(Copy)
+priv struct Sub { priv off: u64, priv len: u64, priv ino: u64 }
+
+/// Raw result of a walk, before anything is judged.
+pub struct Walked {
+    big: Vec<File>,
+    items: Vec<Item>,
+    names: Vec<Vec<str>>,
+    built: Vec<bool>,
+    precious: Vec<str>,
+    places: Vec<Place>,
+    skipped: Vec<str>,
+    files: u64,
+    bytes: u64,
+    unreadable: u64,
+}
+
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    b.to_str() catch { _ => s.clone() }
+}
+
+/// The names in a never-open list, one a line. Blank lines and lines starting with # do not count.
+pub fn names_in(list: str) -> Vec<str> {
+    let out: Vec<str> = ["clients"]
+    for l in list.lines() { let n = lower(l.trim().clone()); if !n.is_empty() && !n.starts_with("#") { out.push(n) } }
+    out
+}
+
+/// Folder names that are not opened in any mode, not even to total them: "clients", and those in ~/.config/leech/never-open.
+/// Fails when that list is there but cannot be read, so nothing is looked at without it.
+pub fn never_open(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$home/.config/leech/never-open"
+    if home.is_empty() { fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: file } }
+    if !std.sys.Fs.exists(file)? { return names_in("") }
+    names_in(std.sys.Fs.read_text(file) catch { _ => fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: file } })
+}
+
+pub fn closed(name: str, never: Vec<str>) -> bool { never.contains(lower(name)) }
+
+/// Whether any folder on the way to `path`, or `path` itself, is one of those.
+pub fn inside_closed(path: str, never: Vec<str>) -> bool {
+    for part in path.split("/") { if closed(part.clone(), never) { return true } }
+    false
+}
+
+/// Folders that are never opened: those named in `never`, private app data, and files kept in the cloud,
+/// where listing alone could start a download.
+pub fn off_limits(path: str, name: str, never: Vec<str>) -> bool {
+    let n = lower(name)
+    if closed(name, never) { return true }
+    if n == ".trash" || n == "cloudstorage" || n == "mobile documents" { return true }
+    if n.ends_with(".photoslibrary") || n.ends_with(".musiclibrary") { return true }
+    if path.ends_with("/Documents/Transfers") { return true }
+    if parent_of(path).ends_with("/Library") {
+        return n == "messages" || n == "mail" || n == "photos" || n == "safari" || n == "calendars"
+            || n == "containers" || n == "group containers" || n == "keychains" || n == "cookies"
+    }
+    false
+}
+
+priv fn starts(name: [u8], want: str) -> bool {
+    if name.len < want.len() { return false }
+    for i in 0..want.len() { if name[i] != want.byte(i) { return false } }
+    true
+}
+priv fn is(name: [u8], want: str) -> bool { name.len == want.len() && starts(name, want) }
+/// Whether `name` is something followed by `want`, not `want` alone.
+priv fn ends(name: [u8], want: str) -> bool {
+    if name.len <= want.len() { return false }
+    let base = name.len - want.len()
+    for i in 0..want.len() { if name[base + i] != want.byte(i) { return false } }
+    true
+}
+
+/// Files Cargo and Finder leave at the top of a build folder.
+priv fn tool_file(name: [u8]) -> bool {
+    is(name, ".rustc_info.json") || is(name, "CACHEDIR.TAG") || is(name, ".DS_Store") || is(name, ".future-incompat-report.json") || is(name, ".cargo-lock")
+}
+
+/// Which names one folder holds, as far as deciding its kind needs.
+@derive(Copy)
+priv struct Marks {
+    priv rustc: bool = false,
+    priv cachedir: bool = false,
+    priv profile: bool = false,
+    priv xbuild: bool = false,
+    priv xaux: bool = false,
+    priv swift: bool = false,
+    priv next_id: bool = false,
+    priv next_any: bool = false,
+    priv deps: bool = false,
+}
+
+priv fn Marks.see(mut m: Marks, name: [u8]) {
+    let c = name[0]
+    if c == '.' {
+        if is(name, ".rustc_info.json") { m.rustc = true }
+        else if is(name, ".package-lock.json") || is(name, ".modules.yaml") || is(name, ".yarn-integrity") || is(name, ".yarn-state.yml") { m.deps = true }
+    } else if c == 'C' {
+        if is(name, "CACHEDIR.TAG") { m.cachedir = true }
+        else if is(name, "CompilationCache.noindex") { m.xaux = true }
+    } else if is(name, "debug") || is(name, "release") { m.profile = true }
+    else if is(name, "Build") { m.xbuild = true }
+    else if is(name, "ModuleCache.noindex") || is(name, "Index.noindex") || is(name, "info.plist") || is(name, "SDKStatCaches.noindex") { m.xaux = true }
+    else if is(name, "workspace-state.json") { m.swift = true }
+    else if is(name, "BUILD_ID") { m.next_id = true; m.next_any = true }
+    else if is(name, "build-manifest.json") { m.next_any = true }
+    else if is(name, "pyvenv.cfg") { m.deps = true }
+}
+
+priv fn Marks.kind(m: Marks, path: str) -> Kind {
+    if m.rustc && (m.cachedir || m.profile) { return Kind.Cargo }
+    if m.xbuild && m.xaux { return Kind.Xcode }
+    let leaf = leaf_of(path)
+    if m.swift && leaf == ".build" { return Kind.SwiftPm }
+    if m.next_any && leaf == ".next" { return Kind.NextJs }
+    if m.deps { return Kind.Deps }
+    if m.cachedir { return Kind.Cache }
+    let up = parent_of(path)
+    if up.ends_with("/Library/Caches") || up.ends_with("/.cache") || path.ends_with("/.npm/_cacache") { return Kind.Cache }
+    Kind.Folder
+}
+
+priv fn text(raw: [u8]) -> str { std.bytes.to_str(raw) catch { _ => "" } }
+
+priv fn Out.charge(mut o: Out, slot: u64, size: u64, mtime: i64) {
+    while o.sums.len() <= slot { o.sums.push(Sum {}) }
+    let s = o.sums[slot]
+    s.bytes = s.bytes + size
+    s.files = s.files + 1u64
+    if mtime > s.newest { s.newest = mtime }
+    o.sums[slot] = s
+}
+
+/// Reads one folder: charges its files to a total and queues the folders inside it.
+priv fn read_folder(
+    move job: Job, dev: u64, wide: bool, never: Vec<str>, next: std.sync.Atomic<u64>,
+    mut buf: std.bytes.Bytes, mut subs: Vec<Sub>, mut names: std.bytes.Bytes, mut files: Vec<Link>, mut todo: Vec<Job>, mut out: Out,
+) needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    subs.clear(); names.clear(); files.clear()
+    let marks = Marks {}
+    let path = text(job.path.view_of())
+    // The names of files that identify a build are only wanted near the top of one.
+    let leaf = leaf_of(path)
+    let products = job.item_depth > 0u32 && job.item_depth <= 3u32 && (leaf == "release" || leaf == "debug")
+    let apps = job.item_depth > 0u32 && job.item_depth <= 5u32 && leaf_of(parent_of(path)) == "Products"
+    let newest = 0i64
+    let pending: Vec<str> = []
+    let precious: Vec<str> = []
+    // The first file here that a build tool would not have written at the top of its folder.
+    let loose = ""
+    let large: Vec<File> = []
+    loop {
+        let count = walk.bulk_read_dir_chunk(dir, walk.BulkWant.Metadata, mut buf, CHUNK)?
+        if count <= 0 { break }
+        let raw = buf.view_of()
+        let at = 0u64
+        for _ in 0..count.to_u64() {
+            match walk.bulk_decode_rec(raw, at, dev) {
+                walk.BulkRec.Truncated => fail std.os.Errno { code: std.os.EINVAL },
+                walk.BulkRec.DotSkip { rec_end } => { at = rec_end },
+                walk.BulkRec.Malformed { rec_end } => { at = rec_end; out.unreadable = out.unreadable + 1u64 },
+                walk.BulkRec.Entry { rec_end, noff, raw_len, entry_err, objtype, dev: edev, ino, nlink, mtime_ns, st_fl, mnt_status, dsize, .. } => {
+                    at = rec_end
+                    if entry_err != 0 { out.unreadable = out.unreadable + 1u64; continue }
+                    let name = raw[noff..noff + raw_len]
+                    marks.see(name)
+                    let kind = walk.darwin_objtype_kind(objtype)
+                    if kind == std.sys.FileKind.Dir {
+                        if edev != dev || mnt_status != 0u32 || (st_fl & SF_DATALESS) != 0u32 { continue }
+                        subs.push(Sub { off: names.len(), len: raw_len, ino })
+                        names.push_bytes(name)
+                        {
+                            let n = name.len
+                            if ends(name, ".app") { if apps { pending.push(text(name[0..n - 4u64])) } }
+                            else if n > 9u64 && ends(name, ".xcresult") { precious.push(text(name)) }
+                            else if ends(name, ".xcarchive") { precious.push(text(name)) }
+                        }
+                    } else {
+                        if mtime_ns > newest { newest = mtime_ns }
+                        if dsize >= BIG && job.item_depth == 0u32 { large.push(File { path: text(name), size: dsize, mtime_ns, ino }) }
+                        files.push(Link { ino, slot: 0u64, size: dsize, names: nlink })
+                        let n = name.len
+                        if job.item_depth == 0u32 && loose.is_empty() && !tool_file(name) { loose = text(name) }
+                        if n > 4u64 && (ends(name, ".dmg") || ends(name, ".pkg") || ends(name, ".ipa")) { precious.push(text(name)) }
+                        if products && ends(name, ".d") && !starts(name, "lib") { pending.push(text(name[0..n - 2u64])) }
+                    }
+                },
+            }
+        }
+    }
+    let slot = job.slot
+    let item_depth = job.item_depth
+    if item_depth == 0u32 {
+        let kind = marks.kind(path)
+        if kind != Kind.Folder || job.depth <= PLACE_DEPTH || leaf.ends_with(".app") {
+            slot = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            out.slots.push(Slot { id: slot, parent: job.slot, kind, path: path.clone(), ino: job.ino, built: (kind == Kind.SwiftPm && marks.profile) || (kind == Kind.NextJs && marks.next_id) })
+            if kind != Kind.Folder { item_depth = 1u32 }
+            if kind == Kind.Cargo && !loose.is_empty() { precious.push(loose.clone()) }
+        }
+    }
+    for f in files {
+        if f.names > 1u32 {
+            out.links.push(Link { ino: f.ino, slot, size: f.size, names: f.names })
+            out.charge(slot, 0u64, 0i64)
+        } else { out.charge(slot, f.size, 0i64) }
+    }
+    while out.sums.len() <= slot { out.sums.push(Sum {}) }
+    if newest > out.sums[slot].newest { let s = out.sums[slot]; s.newest = newest; out.sums[slot] = s }
+    if item_depth > 0u32 {
+        for n in pending { if !n.is_empty() { out.names.push(Found { slot, name: n.clone() }) } }
+        for n in precious { out.precious.push(Found { slot, name: n.clone() }) }
+    }
+    if item_depth == 0u32 && !path.is_empty() {
+        for f in large { if !f.path.is_empty() { out.big.push(File { path: "$path/${f.path}", size: f.size, mtime_ns: f.mtime_ns, ino: f.ino }) } }
+    }
+    for s in subs {
+        let child = std.bytes.Bytes.new()
+        child.push_bytes(job.path.view_of())
+        child.push_byte(47u8)
+        child.push_bytes(names.view_range(s.off, s.off + s.len))
+        if item_depth == 0u32 {
+            let nm = text(names.view_range(s.off, s.off + s.len))
+            let full = text(child.view_of())
+            if off_limits(full, nm, never) {
+                if !wide || closed(nm, never) { out.skipped.push(full); continue }
+                let id = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                out.slots.push(Slot { id, parent: slot, kind: Kind.Folder, path: full, ino: s.ino, built: false })
+                todo.push(Job { path: move child, slot: id, depth: job.depth + 1u32, item_depth: QUIET, ino: s.ino })
+                continue
+            }
+        }
+        todo.push(Job { path: move child, slot, depth: job.depth + 1u32, item_depth: if item_depth > 0u32 { item_depth + 1u32 } else { 0u32 }, ino: s.ino })
+    }
+}
+
+priv fn new_out() -> Out {
+    Out { big: [], sums: [], slots: [], links: [], names: [], precious: [], skipped: [], unreadable: 0u64 }
+}
+
+/// One worker: walks its own queue depth first and hands folders to idle workers.
+priv fn work(
+    ch: std.sync.Channel<Job>, left: std.sync.Atomic<u64>, idle: std.sync.Atomic<u32>, next: std.sync.Atomic<u64>, dev: u64, wide: bool, never: Vec<str>,
+) -> Out needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = new_out()
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let subs: Vec<Sub> = []
+    let names = std.bytes.Bytes.new()
+    let files: Vec<Link> = []
+    let todo: Vec<Job> = []
+    loop {
+        if todo.is_empty() {
+            let _ = idle.fetch_add(1u32, std.sync.Ordering.AcqRel)
+            let got: Option<Job> = try { .Some(ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+            let _ = idle.fetch_sub(1u32, std.sync.Ordering.AcqRel)
+            match move got { .Some(j) => todo.push(move j), .None => break }
+        }
+        let job: Job = todo.pop() catch { _ => break }
+        let before = todo.len()
+        read_folder(move job, dev, wide, never, next, mut buf, mut subs, mut names, mut files, mut todo, mut out) catch {
+            std.os.Errno { .. } => { out.unreadable = out.unreadable + 1u64 },
+        }
+        let added = todo.len() - before
+        if added > 0u64 { let _ = left.fetch_add(added, std.sync.Ordering.AcqRel) }
+        let waiting = idle.load(std.sync.Ordering.Relaxed)
+        while waiting > 0u32 && todo.len() > 1u64 {
+            let give: Job = todo.pop() catch { _ => break }
+            match ch.send(move give) { Result.Ok { .. } => (), Result.Err { .. } => () }
+            waiting = waiting - 1u32
+        }
+        if left.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 { ch.close(); break }
+    }
+    out
+}
+
+/// How many workers read folders at once. More finish sooner but fight over the file system: on an M1 Pro, 8 took 8 s and
+/// 35 s of processor time, and 2 took 20 s and 15 s.
+pub const WORKERS: u64 = 2u64
+
+/// Walks `roots` once, in parallel, and totals every folder worth naming.
+pub fn walk_roots(roots: Vec<str>, workers: u64) -> Walked needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    walk_all(roots, workers, false)?
+}
+
+/// Like [[walk_roots]]; `wide` also totals private folders, without naming what they hold.
+pub fn walk_all(roots: Vec<str>, workers: u64, wide: bool) -> Walked needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    walk_without(roots, workers, wide, never_open(std.sys.Env.var("HOME") ?? "")?)?
+}
+
+/// Like [[walk_all]], with the names not to open given.
+pub fn walk_without(roots: Vec<str>, workers: u64, wide: bool, never: Vec<str>) -> Walked needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    let w = Walked { big: [], items: [], names: [], built: [], precious: [], places: [], skipped: [], files: 0u64, bytes: 0u64, unreadable: 0u64 }
+    for root in roots {
+        if inside_closed(std.sys.Fs.resolve(root)?, never) { w.skipped.push(root.clone()); continue }
+        let st = std.sys.Fs.stat(root)?
+        if st.kind != std.sys.FileKind.Dir { w.skipped.push(root.clone()); continue }
+        let ch = std.sync.Channel.unbounded<Job>()
+        let left = std.sync.Atomic.new<u64>(1u64)
+        let idle = std.sync.Atomic.new<u32>(0u32)
+        let next = std.sync.Atomic.new<u64>(1u64)
+        let path = std.bytes.Bytes.new()
+        path.push_str(root)
+        match ch.send(Job { path: move path, slot: NO_SLOT, depth: 0u32, item_depth: 0u32, ino: st.inode }) { Result.Ok { .. } => (), Result.Err { .. } => () }
+        let outs = std.tasks.run_workers<Out>(workers, |_k: u64| -> Out { work(ch, left, idle, next, st.dev, wide, never) })
+        std.sync.Channel.release<Job>(move ch)
+        let count = std.sync.Atomic.into_inner<u64>(move next)
+        gather(mut w, outs, count)
+    }
+    w
+}
+
+/// Joins what the workers saw under one root.
+priv fn gather(mut w: Walked, outs: Vec<Out>, count: u64) {
+    let sums: Vec<Sum> = Vec.filled<Sum>(count, Sum {})
+    let shared: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let parent: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let index: Vec<u64> = Vec.filled<u64>(count, std.u64.MAX)
+    let links: Vec<Link> = []
+    for o in outs {
+        w.unreadable = w.unreadable + o.unreadable
+        for f in o.big { w.big.push(f.clone()) }
+        for s in o.skipped { w.skipped.push(s.clone()) }
+        for i in 0..o.sums.len() {
+            let a = sums[i]; let b = o.sums[i]
+            a.bytes = a.bytes + b.bytes; a.files = a.files + b.files
+            if b.newest > a.newest { a.newest = b.newest }
+            sums[i] = a
+        }
+        for l in o.links { links.push(l) }
+        for s in o.slots { parent[s.id] = s.parent }
+    }
+    links.sort_unstable_by(|a: Link, b: Link| -> std.Ordering { a.ino.cmp(b.ino).then(a.slot.cmp(b.slot)) })
+    let i = 0u64
+    while i < links.len() {
+        let j = i
+        while j < links.len() && links[j].ino == links[i].ino {
+            // Each folder holding a name of this file: count it once there, and mark the bytes
+            // shared when some name stands elsewhere.
+            let k = j
+            while k < links.len() && links[k].ino == links[i].ino && links[k].slot == links[j].slot { k = k + 1u64 }
+            let s = links[j].slot
+            if j == i { let t = sums[s]; t.bytes = t.bytes + links[i].size; sums[s] = t }
+            if k - j < links[i].names.to_u64() { shared[s] = shared[s] + (if j == i { links[i].size } else { 0u64 }) }
+            j = k
+        }
+        i = j
+    }
+    // Totals roll up from the highest id, because a folder's id is always above its parent's.
+    let rolled: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let id = count
+    while id > 1u64 {
+        id = id - 1u64
+        rolled[id] = rolled[id] + sums[id].bytes
+        w.files = w.files + sums[id].files
+        if parent[id] != NO_SLOT { rolled[parent[id]] = rolled[parent[id]] + rolled[id] } else { w.bytes = w.bytes + rolled[id] }
+    }
+    for o in outs {
+        for s in o.slots {
+            if s.kind == Kind.Folder { w.places.push(Place { path: s.path.clone(), bytes: rolled[s.id] }); continue }
+            index[s.id] = w.items.len()
+            w.items.push(Item {
+                path: s.path.clone(), kind: s.kind.label(), project: "", bytes: rolled[s.id], shared: shared[s.id],
+                files: sums[s.id].files, newest_ns: sums[s.id].newest, inode: s.ino, verdict: "look", why: "", keeper: "",
+            })
+            w.names.push([])
+            w.built.push(s.built)
+            w.precious.push("")
+        }
+    }
+    for o in outs {
+        for f in o.names { let at = index[f.slot]; if at != std.u64.MAX && !w.names[at].contains(f.name) { w.names[at].push(f.name.clone()) } }
+        for f in o.precious { let at = index[f.slot]; if at != std.u64.MAX { w.precious[at] = f.name.clone() } }
+    }
+}

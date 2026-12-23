@@ -1,0 +1,93 @@
+namespace leech
+
+/// What a folder is, decided from marker files inside it and never from its name alone.
+@derive(std.Eq, Copy)
+pub enum Kind { Folder, Cargo, Xcode, SwiftPm, NextJs, Deps, Cache }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        Kind.Folder => "folder",
+        Kind.Cargo => "cargo",
+        Kind.Xcode => "xcode",
+        Kind.SwiftPm => "swiftpm",
+        Kind.NextJs => "nextjs",
+        Kind.Deps => "deps",
+        Kind.Cache => "cache",
+    }
+}
+
+pub fn Kind.is_build(k: Kind) -> bool {
+    k == Kind.Cargo || k == Kind.Xcode || k == Kind.SwiftPm || k == Kind.NextJs
+}
+
+/// One reportable folder. `verdict` is `old` (safe to remove), `keep`, or `look` (a person decides).
+@derive(std.Json)
+pub struct Item {
+    path: str,
+    kind: str,
+    project: str,
+    bytes: u64,
+    /// Bytes also reachable through a hard link outside this folder, so removing it frees nothing.
+    shared: u64,
+    files: u64,
+    newest_ns: i64,
+    inode: u64,
+    verdict: str,
+    why: str,
+    /// The newer build that makes this one old. Empty unless `verdict` is `old`.
+    keeper: str,
+}
+
+@derive(std.Json)
+pub struct Place { path: str, bytes: u64 }
+
+@derive(std.Json)
+pub struct Report {
+    version: u32,
+    made_ns: i64,
+    scan_ms: u64,
+    files: u64,
+    bytes: u64,
+    unreadable: u64,
+    skipped: Vec<str>,
+    places: Vec<Place>,
+    items: Vec<Item>,
+}
+
+pub fn human(n: u64) -> str {
+    let gb = 1_000_000_000u64
+    if n >= gb { return "${n / gb}.${(n % gb) / 100_000_000u64} GB" }
+    if n >= 1_000_000u64 { return "${n / 1_000_000u64} MB" }
+    "${n / 1000u64} KB"
+}
+
+pub fn parent_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 { return if i == 0u64 { "/" } else { path[0..i].clone() } }
+    }
+    ""
+}
+
+pub fn leaf_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 { return path[i..path.len()].clone() }
+        i = i - 1u64
+    }
+    path.clone()
+}
+
+/// Whether `path` is `dir` or stands inside it.
+pub fn within(path: str, dir: str) -> bool {
+    path == dir || (path.starts_with(dir) && path.len() > dir.len() && path.byte(dir.len()) == 47u8)
+}
+
+/// One thing picked in the window, with the command that removes it.
+@derive(std.Json)
+pub struct Pick { name: str, note: str, bytes: u64, verb: str, arg: str }
+
+/// What became of a pick.
+@derive(std.Json)
+pub struct Outcome { name: str, bytes: u64, ok: bool, note: str }

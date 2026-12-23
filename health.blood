@@ -1,0 +1,34 @@
+namespace leech
+
+
+
+pub fn ask(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    let out = std.sys.Process.run_status(c) catch { _ => return "" }
+    if out.status == (std.sys.Exit.Code { code: 0u8 }) { out.stdout } else { "" }
+}
+
+/// The app a program belongs to: the outermost `.app` in its path, else its own name.
+pub fn app_of(path: str) -> str {
+    let at = path.find(".app/") ?? return leaf_of(path)
+    leaf_of(path[0..at].clone())
+}
+
+/// The ten apps using most memory.
+pub fn hogs() -> Vec<Place> needs { std.sys.Process } {
+    let apps: Vec<Place> = []
+    let at = std.Map.new<str, u64>()
+    for line in ask("/bin/ps", ["-axo", "rss=,comm="]).lines() {
+        let t = line.trim().clone()
+        let gap = t.find(" ") ?? continue
+        let kb = t[0..gap].parse_u64() catch { _ => continue }
+        let name = app_of(t[gap + 1u64..t.len()].trim().clone())
+        if at.get_cloned(name) is .Some(i) { apps[i].bytes = apps[i].bytes + kb * 1024u64 }
+        else { at.insert(name.clone(), apps.len()); apps.push(Place { path: name, bytes: kb * 1024u64 }) }
+    }
+    apps.sort_by(|a: Place, b: Place| -> std.Ordering { b.bytes.cmp(a.bytes) })
+    let top: Vec<Place> = []
+    for i in 0..apps.len() { if i < 10u64 { top.push(Place { path: apps[i].path.clone(), bytes: apps[i].bytes }) } }
+    top
+}
