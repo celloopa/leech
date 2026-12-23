@@ -298,10 +298,13 @@ priv fn metric(hue: Look, mut v: ui.View<Msg>, key: str, name: str, big: str, sm
     }
 }
 
+pub fn full_percent(free: u64, total: u64) -> u64 { if free >= total { 0u64 } else { 100u64 - free * 100u64 / total } }
+
 priv fn health_page(s: Ui, mut v: ui.View<Msg>) {
     let hue = s.look
-    let full = 100u64 - s.free * 100u64 / s.total
-    heading(hue, mut v, "Your Mac is $full% full", if s.picks.is_empty() { "${human(s.free)} free of ${human(s.total)}. Pick things below to make room." } else { "What you picked takes you to ${human(s.free + weight_of(s))} free." })
+    // On a first run the disk's size is not known until the first reading comes back.
+    let title = if s.vitals is .None { "${human(s.free)} free" } else { "Your Mac is ${full_percent(s.free, s.total)}% full" }
+    heading(hue, mut v, title, if s.vitals is .None { "Looking at what fills it." } else if s.picks.is_empty() { "${human(s.free)} free of ${human(s.total)}. Pick things below to make room." } else { "What you picked takes you to ${human(s.free + weight_of(s))} free." })
     if s.vitals is .Some(k) {
         let comma = k.battery.find(", ") ?? k.battery.len()
         v.row("vitals", ui.Box { gap: 20.0 }) { mut v =>

@@ -382,3 +382,21 @@ test "busy apps are read from the last sample and joined by app" {
     assert apps[0].bytes == 100u64 * 1048576u64 + 1073741824u64
     assert apps[1].name == "macOS itself" && apps[1].tenths == 20u64
 }
+
+test "how full the disk is, before and after its size is known" {
+    assert full_percent(70_000_000_000u64, 1u64) == 0u64
+    assert full_percent(0u64, 0u64) == 0u64
+    assert full_percent(0u64, 500u64) == 100u64
+    assert full_percent(125u64, 500u64) == 75u64
+}
+
+test "a home folder without Applications of its own is fine" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        assert app_roots(r).len() == 1u64
+        sh("mkdir '$r/Applications'")
+        assert app_roots(r).len() == 2u64
+    }
+}

@@ -86,10 +86,17 @@ priv fn opened(path: str) -> i64 needs { std.sys.Process } {
     days.to_i64() * 86_400_000_000_000i64
 }
 
+/// Where apps live. Most people have no Applications folder of their own.
+pub fn app_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["/Applications"]
+    if std.sys.Fs.exists("$home/Applications") catch { _ => false } { out.push("$home/Applications") }
+    out
+}
+
 pub fn list_apps() -> Vec<AppInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
     let h = home()
     let paths = app_paths(h)
-    let roots: Vec<str> = ["/Applications", "$h/Applications"]
+    let roots = app_roots(h)
     let sizes = std.Map.new<str, u64>()
     let w = walk_roots(roots, WORKERS) catch { _ => return [] }
     for p in w.places { sizes.insert(p.path.clone(), p.bytes) }
