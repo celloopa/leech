@@ -180,9 +180,10 @@ priv fn push_button(hue: Look, mut v: ui.View<Msg>, key: str, label: str, main: 
 }
 
 priv fn heading(hue: Look, mut v: ui.View<Msg>, title: str, sub: str) {
-    v.text("title", title, v.style(type_in(30.0, 2u8, hue.ink)))
+    let room = page_width(mut v); let big = type_in(30.0, 2u8, hue.ink)
+    v.text("title", fit(mut v, title, big, room), v.style(big))
     v.spacer("tg", .Fill, .Fixed { pt: 4.0 })
-    v.text("sub", sub, v.style(type_in(15.0, 0u8, hue.muted)))
+    para(mut v, "sub", sub, 15.0, type_in(15.0, 0u8, hue.muted), room)
     v.spacer("sg", .Fill, .Fixed { pt: 22.0 })
 }
 
@@ -205,15 +206,17 @@ priv fn working_page(s: Ui, mut v: ui.View<Msg>) {
     for i in 0..n {
         let p = s.picks[i]
         if i > 0u64 { v.rect("r$i", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) }) }
-        v.row("w$i", ui.Box { h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center }) { mut v =>
+        let room = page_width(mut v) - 146.0
+        v.row("w$i", ui.Box { min_h: 58.0, gap: 12.0, align: .Center }) { mut v =>
             v.row("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
                 if i < at { if s.done[i].ok { tick(hue, mut v, true) } else { v.spacer("x", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }) } }
                 else if i == at { v.image("drops", ui.Size { w: 32.0, h: 32.0 }, drop_mark()) }
                 else { tick(hue, mut v, false) }
             }
-            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                v.text("name", p.name, v.style(type_in(15.0, 2u8, if i > at { hue.muted } else { hue.ink })))
-                v.text("note", if i > at { "Waiting" } else if i == at { "Removing" } else if s.done[i].ok { "Removed" } else { "Stayed. ${capital(s.done[i].note)}" }, v.style(type_in(13.0, 0u8, hue.muted)))
+            v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                let big = type_in(15.0, 2u8, if i > at { hue.muted } else { hue.ink })
+                v.text("name", fit(mut v, p.name, big, room), v.style(big))
+                para(mut v, "note", if i > at { "Waiting" } else if i == at { "Removing" } else if s.done[i].ok { "Removed" } else { "Stayed. ${capital(s.done[i].note)}" }, 13.0, type_in(13.0, 0u8, hue.muted), room)
             }
             v.text_box("size", human(p.bytes), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(if i > at { hue.muted } else { hue.ink }), font: ui.Font.aligned(15.0, face(2u8), ui.TextAlign.Right) }))
         }
@@ -234,18 +237,53 @@ priv fn tick(hue: Look, mut v: ui.View<Msg>, on: bool) {
     }
 }
 
+/// Drops the middle of `s`, so that about `share` of it is left and both ends still show.
+pub fn squeeze(s: str, share: f32) -> str {
+    let n = s.len()
+    let keep = (n.to_f64().to_f32() * share).to_u64()
+    if keep + 3u64 >= n { return s.clone() }
+    let a = keep / 2u64
+    let b = n - keep / 2u64
+    // Never cut inside a letter.
+    while a > 0u64 && (s.byte(a) & 0xC0u8) == 0x80u8 { a = a - 1u64 }
+    while b < n && (s.byte(b) & 0xC0u8) == 0x80u8 { b = b + 1u64 }
+    "${s[0..a]}\u{2026}${s[b..n]}"
+}
+
+/// `s` on one line of `width` points, shortened in the middle when it is longer.
+priv fn fit(mut v: ui.View<Msg>, s: str, style: ui.Style, width: f32) -> str {
+    let full = v.measure_text(s, style.font)
+    if full <= width { s.clone() } else { squeeze(s, width / full * 0.92) }
+}
+
+/// Text over as many lines as it needs. Two lines of Archivo are too low for `v.text`, which then cuts them to one.
+priv fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, style: ui.Style, width: f32) {
+    let full = v.measure_text(s, style.font)
+    if full <= width { v.text(key, s, v.style(style)); return }
+    // Lines break at words, so each holds a little less than its width.
+    let lines = (full / (width * 0.9)).to_u64() + 1u64
+    v.text_box(key, s, .Fixed { pt: width }, .Fixed { pt: lines.to_f64().to_f32() * size * 1.2 }, v.style(style))
+}
+
+/// The page beside the tank, without its margins.
+priv fn page_width(mut v: ui.View<Msg>) -> f32 { v.width() - TANK_W - 80.0 }
+
 priv fn line_row(s: Ui, mut v: ui.View<Msg>, l: Line, i: u64, first: bool) {
     let hue = s.look
     let can = !l.verb.is_empty()
     if !first { v.rect("r$i", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(hue.rule) }) }) }
     let st = v.style(ui.Style { radius: 8.0, fade_enter: true, enter_dy: 10.0, fade_exit: true, hover_bg: if can { .Some(hue.hover) } else { .None } })
-    v.row("row$i", ui.Box { h: .Fixed { pt: 58.0 }, gap: 16.0, align: .Center, style: st }) { mut v =>
+    let room = page_width(mut v) - 142.0
+    // A place is cut short to stay on one line. A reason is shown whole, and the row grows to hold it.
+    let place = s.step != Step.Done && l.note.contains("/")
+    v.row("row$i", ui.Box { min_h: 58.0, gap: 16.0, align: .Center, style: st }) { mut v =>
         // A click belongs to the node declared last, so it has to come before anything in the row.
         if can { v.on_click(.Toggle(i)); v.describe(if picked(s, l) { ui.CHECKED } else { 0u8 }, l.name) }
         if can { tick(hue, mut v, picked(s, l)) } else { v.spacer("no", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }) }
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-            v.text("name", l.name, v.style(type_in(15.0, 2u8, hue.ink)))
-            if !l.note.is_empty() { v.text("note", l.note, v.style(type_in(13.0, 0u8, hue.muted))) }
+        v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            let big = type_in(15.0, 2u8, hue.ink); let small = type_in(13.0, 0u8, hue.muted)
+            v.text("name", fit(mut v, l.name, big, room), v.style(big))
+            if !l.note.is_empty() { if place { v.text("note", fit(mut v, l.note, small, room), v.style(small)) } else { para(mut v, "note", l.note, 13.0, small, room) } }
         }
         if l.bytes > 0u64 { v.text_box("size", human(l.bytes), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(hue.ink), font: ui.Font.aligned(15.0, face(2u8), ui.TextAlign.Right) })) }
     }
