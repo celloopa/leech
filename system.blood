@@ -44,7 +44,7 @@ pub fn chores() -> Vec<Chore> {
         Chore { name: "brew", title: "Tidy Homebrew", why: "Removes old downloads and versions", program: "/opt/homebrew/bin/brew", args: ["cleanup"], admin: false },
         Chore { name: "previews", title: "Rebuild Quick Look", why: "Helps when Finder previews are blank or old", program: "/usr/bin/qlmanage", args: ["-r", "cache"], admin: false },
         Chore { name: "dns", title: "Clear the DNS cache", why: "Helps when one site will not load", program: "/usr/bin/dscacheutil", args: ["-flushcache"], admin: true },
-        Chore { name: "spotlight", title: "Rebuild Spotlight", why: "Helps when search misses files. Search is slow while it runs", program: "/usr/bin/mdutil", args: ["-E", "/"], admin: true },
+        Chore { name: "spotlight", title: "Rebuild Spotlight", why: "Helps when search misses files. Slow while it runs", program: "/usr/bin/mdutil", args: ["-E", "/"], admin: true },
         Chore { name: "simulators", title: "Remove stranded simulators", why: "Deletes simulator phones whose iOS version is gone", program: "/usr/bin/xcrun", args: ["simctl", "delete", "unavailable"], admin: false },
     ]
 }
