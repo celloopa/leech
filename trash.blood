@@ -18,6 +18,15 @@ pub fn protected(path: str, home: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+/// Moves one thing to the Trash and says where it is there, or `.None` when it stayed. Never deletes.
+pub fn bin(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let said = ask("/usr/bin/trash", ["-v", path.clone()])
+    if std.sys.Fs.exists(path) catch { _ => true } { return .None }
+    let at = said.find("\" to \"") ?? return .Some("the Trash")
+    let rest = said[at + 6u64..said.len()].clone()
+    .Some(rest[0..rest.find("\"\n") ?? rest.len()].clone())
+}
+
 /// Finder moves what belongs to the system, and asks for the password in macOS's own window. Leech never sees it.
 /// The path is handed over as data, not written into the script.
 const FINDER: str = r#"on run argv

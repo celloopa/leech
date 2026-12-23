@@ -7,7 +7,7 @@ Window       leech window                     everything below, to look at and c
 Junk         leech junk                       caches, logs, AI files, mail attachments, Trash
              leech junk NAME [--apply]        clear one that is made again
 Builds       leech scan [--all] [FOLDER...]   old builds, caches and installed packages
-             leech clean [--apply] [PATH...]  remove old builds, or a cache you name
+             leech clean [--apply] [PATH...]  old builds, or a cache you name, to the Trash
 Performance  leech health                     disk, memory, battery, processor, network, drives
              leech login                      apps that open at login, and background jobs
              leech off LABEL [--apply]        switch off one of your background jobs
@@ -105,19 +105,20 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, 
         if !hit { std.sys.Stdio.eprintln("leech: $n is not in the last scan"); return 2u8 }
     }
     let open = open_paths() ?? { std.sys.Stdio.eprintln("leech: cannot tell which files are open, so nothing was removed"); return 1u8 }
-    let before = free_bytes("/System/Volumes/Data")
     let done = 0u64; let total = 0u64; let left = 0u64
     for it in rep.items {
         let is_named = named.contains(it.path)
         if named.len() > 0u64 && !is_named { continue }
         if named.is_empty() && it.verdict != "old" { continue }
         let now = std.sys.Clock.wall().ns
-        let note = "removed"
+        let note = ""
         let ok = false
         if refuse(it, is_named, open, now) is .Some(reason) { note = reason }
-        else if !apply { say("would remove  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64; continue }
-        else { ok = try { remove(it.path)?; true } catch { std.sys.IoError { .. } => { note = "removal failed part way"; false } } }
-        if ok { say("removed  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64 }
+        else if !apply { say("would move to Trash  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64; continue }
+        // To the Trash and never deleted: a build can hold a file someone put there, and no list of names finds them all.
+        else if bin(it.path) is .Some(place) { ok = true; note = "moved to $place" }
+        else { note = "macOS would not move it to the Trash" }
+        if ok { say("moved to Trash  ${human(it.bytes)}  ${it.path}"); total = total + it.bytes; done = done + 1u64 }
         else { say("left  ${it.path}: $note"); left = left + 1u64 }
         if apply {
             let line = std.json.encode<Receipt>(Receipt { path: it.path.clone(), bytes: if ok { it.bytes } else { 0u64 }, removed: ok, note, at_ns: now })
@@ -128,7 +129,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, 
             std.sys.Fs.write_atomic(log, "$old$line\n") catch { _ => std.sys.Stdio.eprintln("leech: receipt not saved") }
         }
     }
-    if apply { say("$done removed, ${human(total)} by size; free space ${human(before)} -> ${human(free_bytes("/System/Volumes/Data"))}; $left left") }
+    if apply { say("$done moved to the Trash, ${human(total)}; the space comes back when you empty it; $left left") }
     else { say("$done would go, ${human(total)}; $left left; nothing was changed") }
     if left > 0u64 { 1u8 } else { 0u8 }
 }

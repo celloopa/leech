@@ -10,10 +10,12 @@ Nothing changes without `--apply`, or without the review page in the window. Wha
 
 | Picked | What happens |
 |---|---|
-| Caches, logs, package downloads | Deleted for good. Items a running program has open stay |
-| Old builds | Deleted for good. The newest finished build stays |
+| Caches, logs, package downloads | Deleted for good, so keep nothing of your own in them. Items a running program has open stay |
+| Old builds | Moved to the Trash whole, with any file you put inside. The newest finished build stays, and so does a build with a file open |
 | Apps and your own files | Moved to the Trash. For apps that belong to the system, Finder asks for your password. If an app stays, so do its settings |
 | Homebrew packages | Uninstalled; `brew install NAME` brings one back |
+
+"Old" means a newer finished build of the same project exists. Leech does not check that the older one can be rebuilt exactly: without a `Cargo.lock`, for example, a rebuild may pick newer packages. It does not look for your own files in a build either, so look through the Trash before you empty it. `leech clean PATH`, for a cache or installed packages you name, uses the Trash too.
 
 Every removal adds a line to `~/.local/state/leech/receipts.jsonl`.
 

@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleExecutable</key><string>Leech</string>
 <key>CFBundleIconFile</key><string>Leech</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.2.2</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>ATSApplicationFontsPath</key><string>Fonts</string>
 <key>NSAppleEventsUsageDescription</key><string>Leech asks Finder to move apps that belong to the system to the Trash. macOS asks for your password.</string>

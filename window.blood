@@ -475,13 +475,13 @@ priv fn map_page(s: Ui, mut v: ui.View<Msg>, w: f32, h: f32) {
 priv fn review_page(s: Ui, mut v: ui.View<Msg>) {
     let hue = s.look
     let trash = false; let gone = false
-    for p in s.picks { if p.verb == "trash" || p.verb == "uninstall" { trash = true } else { gone = true } }
+    for p in s.picks { if p.verb == "trash" || p.verb == "uninstall" || p.verb == "clean" { trash = true } else { gone = true } }
     let sub = if trash && gone { "Each line says where it goes. Trash space comes back when you empty it." } else if trash { "All of this goes to the Trash. The space comes back when you empty it." } else { "All of this is deleted for good. Its owner makes it again when needed." }
     heading(hue, mut v, "Check before anything goes", if trash { "$sub macOS may ask for your password." } else { sub })
     let first = true
     let i = 0u64
     for p in s.picks {
-        let how = if p.verb == "uninstall" { "To the Trash, with the files it keeps. ${p.arg}" } else if p.verb == "trash" { "To the Trash. ${short(p.arg, s.home)}" } else if p.verb == "clean" { "Deleted for good. A newer build stays. ${short(p.arg, s.home)}" } else if p.verb == "packages" { "Uninstalled. `brew install ${p.arg}` brings it back" } else { "Deleted for good. ${p.note}" }
+        let how = if p.verb == "uninstall" { "To the Trash, with the files it keeps. ${p.arg}" } else if p.verb == "trash" { "To the Trash. ${short(p.arg, s.home)}" } else if p.verb == "clean" { "To the Trash, with everything in it. ${short(p.arg, s.home)}" } else if p.verb == "packages" { "Uninstalled. `brew install ${p.arg}` brings it back" } else { "Deleted for good. ${p.note}" }
         line_row(s, mut v, Line { head: "", name: p.name.clone(), note: how, bytes: p.bytes, verb: "", arg: "" }, i, first)
         first = false; i = i + 1u64
     }

@@ -174,8 +174,10 @@ test "removal is refused when anything changed since the scan" {
         std.sys.Fs.rename("$r/b/target", "$r/b/moved")?
         assert refuse(it, false, none, LONG_AGO) is .Some(_)
         std.sys.Fs.rename("$r/b/moved", "$r/b/target")?
-        remove(it.path)?
+        let place = bin(it.path) ?? ""
+        assert place.starts_with("/")
         assert !std.sys.Fs.exists("$r/a/target")?
+        std.sys.Fs.remove_tree(place) catch { _ => () }
         assert std.sys.Fs.exists("$r/b/target/release/z1")?
     }
 }
@@ -406,4 +408,60 @@ test "long names lose their middle, never half a letter" {
     assert squeeze("abcdefghijklmnopqrst", 0.5) == "abcde\u{2026}pqrst"
     let odd = "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"
     for k in 0..10u64 { let t = squeeze(odd, k.to_f64().to_f32() / 10.0); assert t.starts_with("\u{e9}") || t.starts_with("\u{2026}") }
+}
+
+/// An old and a new build of each kind, the old ones with a note written by hand two folders down.
+priv fn four_builds(r: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    for v in ["old", "new"] {
+        cargo("$r/$v/cargo/target", "madeup")
+        let x = "$r/$v/xc/DD"
+        put("$x/info.plist", "x"); put("$x/Index.noindex/a", "x"); put("$x/Build/Products/Debug/MadeUp.app/Contents/a", "x")
+        let w = "$r/$v/swift"
+        put("$w/Package.swift", "let package = Package(name: \"madeupkit\")"); put("$w/.build/workspace-state.json", "{}"); put("$w/.build/release/a.o", "x")
+        let n = "$r/$v/next"
+        put("$n/package.json", "{\"name\": \"madeup-site\"}"); put("$n/.next/BUILD_ID", "1"); put("$n/.next/server/a.js", "x")
+    }
+    let notes: Vec<str> = ["$r/old/cargo/target/release", "$r/old/xc/DD/Build", "$r/old/swift/.build/release", "$r/old/next/.next/server"]
+    for d in notes { put("$d/mine/notes.txt", "by hand") }
+    sh("find '$r/old' -type f -exec touch -t 202001010000 {} +")
+    ["$r/old/cargo/target", "$r/old/xc/DD", "$r/old/swift/.build", "$r/old/next/.next"]
+}
+
+test "a file written by hand inside an old build of any kind can be had back" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let builds = four_builds(r)
+        let w = look(r)?
+        let inside: Vec<str> = ["release/mine/notes.txt", "Build/mine/notes.txt", "release/mine/notes.txt", "server/mine/notes.txt"]
+        for i in 0..4u64 {
+            let it = item(w, builds[i])
+            assert it.verdict == "old"
+            assert refuse(it, false, [], LONG_AGO) is .None
+            let place = bin(it.path) ?? ""
+            assert !std.sys.Fs.exists(it.path)?
+            assert place.starts_with("/")
+            // Only an app with Full Disk Access may look inside the Trash.
+            let kept = std.sys.Fs.read_text("$place/${inside[i]}") catch { _ => "not allowed to look" }
+            assert kept == "by hand" || kept == "not allowed to look"
+            if kept == "by hand" { std.sys.Fs.remove_tree(place)? }
+        }
+    }
+}
+
+test "a build with a file held open stays, in every kind" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let builds = four_builds(r)
+        let w = look(r)?
+        sh("cd '$r/old'; sleep 60 < cargo/target/release/mine/notes.txt >/dev/null 2>&1 3< xc/DD/Build/mine/notes.txt 4< swift/.build/release/mine/notes.txt 5< next/.next/server/mine/notes.txt & echo $$! > '$r/pid'")
+        let open = open_paths() ?? []
+        for b in builds { assert (refuse(item(w, b), false, open, LONG_AGO) ?? "") == "a running program has it open" }
+        sh("kill $$(cat '$r/pid')")
+        let after = open_paths() ?? ["none"]
+        for b in builds { assert refuse(item(w, b), false, after, LONG_AGO) is .None }
+    }
 }
