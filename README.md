@@ -24,11 +24,11 @@ Every removal adds a line to `~/.local/state/leech/receipts.jsonl`.
     mkdir -p ~/.config/leech
     echo "Tax returns" >> ~/.config/leech/never-open
 
-Leech does not list, total or read these folders in scans, the map, or the searches for large files, duplicates and alike pictures. It won't move one, or anything inside one, to the Trash. If the list is there but can't be read, Leech stops instead of looking without it.
+Leech does not list, total or read these folders in scans, the map, or the searches for large files, duplicates and alike pictures. It won't move one, or anything inside one, to the Trash. A cache, build or installed package that holds one stays whole. If the list is there but can't be read, Leech stops instead of looking without it.
 
 Two limits:
 
-- The name is not checked inside a build folder, an app's cache, or an installed package such as `node_modules`. Leech counts and removes each of those as one thing. The map also totals macOS's private app folders, such as Mail, without checking names inside them.
+- `clients` is not checked inside `node_modules` or `site-packages`, where published packages use that name themselves. Names in your own list are.
 - If you move a folder to the Trash, everything in it goes too, including a listed folder further down.
 
 **Things it won't move to the Trash.** Anything in `~/.config`, `~/.ssh`, `~/.gnupg` or `~/Library/Keychains`; a folder that is itself a git project; your home folder's main folders and those of `~/Library`; anything reached through a link; and anything outside your home folder other than an app in `/Applications`. It also won't remove old builds in `~/.config`. Keys kept anywhere else are not recognised, so check what you pick.

@@ -224,6 +224,32 @@ test "versions compare by number and dates print" {
     assert day(1_709_164_800_000_000_000i64) == "2024-02-29"
 }
 
+test "a cache or build holding a never-open folder is not removed" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let c = "$r/Library/Caches"
+        put("$c/plain/a/b.bin", "1"); put("$c/deep/a/b/Secret-Work/x.txt", "22"); put("$c/named/a/clients/x.txt", "22")
+        put("$c/pack/node_modules/kit/clients/x.js", "1"); put("$c/pack2/node_modules/kit/secret-work/x.js", "1")
+        cargo("$r/p/target", "app"); put("$r/p/target/release/deps/secret-work/x.txt", "1")
+        let never = names_in("secret-work")
+        for wide in [false, true] {
+            for name in ["plain", "pack"] {
+                let one: Vec<str> = ["$c/$name"]
+                let w = walk_without(one, 4u64, wide, never)?
+                assert w.skipped.is_empty() && w.precious[0].is_empty()
+            }
+            for path in ["$c/deep", "$c/named", "$c/pack2", "$r/p/target"] {
+                let one: Vec<str> = [path.clone()]
+                let w = walk_without(one, 4u64, wide, never)?
+                assert w.skipped.len() == 1u64
+                assert !w.precious[0].is_empty()
+            }
+        }
+    }
+}
+
 test "builds inside .config are not removed" {
     provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let it = Item { path: "${std.sys.Env.var("HOME") ?? ""}/.config/made-up/target", kind: "cargo", project: "", bytes: 0u64, shared: 0u64, files: 0u64, newest_ns: 0i64, inode: 0u64, verdict: "old", why: "", keeper: "" }

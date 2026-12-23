@@ -93,6 +93,11 @@ pub fn never_open(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.Io
 
 pub fn closed(name: str, never: Vec<str>) -> bool { never.contains(lower(name)) }
 
+/// Published packages often have a folder of their own called "clients".
+priv fn package_part(name: str, parent: str) -> bool {
+    lower(name) == "clients" && ("$parent/".contains("/node_modules/") || "$parent/".contains("/site-packages/"))
+}
+
 /// Whether any folder on the way to `path`, or `path` itself, is one of those.
 pub fn inside_closed(path: str, never: Vec<str>) -> bool {
     for part in path.split("/") { if closed(part.clone(), never) { return true } }
@@ -274,6 +279,14 @@ priv fn read_folder(
         for f in large { if !f.path.is_empty() { out.big.push(File { path: "$path/${f.path}", size: f.size, mtime_ns: f.mtime_ns, ino: f.ino }) } }
     }
     for s in subs {
+        // A cache or build holding a never-open folder stays whole: "precious" keeps it from being removed.
+        if item_depth > 0u32 {
+            let nm = text(names.view_range(s.off, s.off + s.len))
+            if closed(nm, never) && !package_part(nm, path) {
+                out.skipped.push("$path/$nm"); out.precious.push(Found { slot, name: nm })
+                continue
+            }
+        }
         let child = std.bytes.Bytes.new()
         child.push_bytes(job.path.view_of())
         child.push_byte(47u8)
