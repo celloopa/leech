@@ -13,7 +13,9 @@ The fuller your disk, the higher the tank. Pick what goes and watch it drop.
 
 Free and open source. Apple silicon, macOS 15 or later. Signed and notarized.
 
-<!-- film -->
+<a href="https://github.com/celloopa/leech/blob/main/docs/leech.mp4"><img src="docs/film.webp" width="800" alt="The Leech film. A laptop fills with blood until it spills over the keyboard, then a leech drinks it up and the Mac is clear. It ends on: Leech, written in Blood."></a>
+
+[Watch with sound](https://github.com/celloopa/leech/blob/main/docs/leech.mp4)
 
 </div>
 
